@@ -141,7 +141,68 @@ def load_file(package, folder, gate_folder, run_id):
                                 coherence_limit=v["checks"]["coherence"]["threshold"],
                                 distance_limit=v["checks"]["distance"]["threshold"])
     anon = arun.get("anonymeter") or {}
+    base = priv["holdout_baseline"]
+    atyp = [q for q in mia.get("mia_by_atypicality", []) if "most atypical" in q["quartile"]]
+    assoc, assoc_floor = comp["associations"], ev["association_noise_floor"]
+    kinds = ("num_num", "cat_cat", "num_cat")
+    strata = {k: v for k, v in comp["subgroup_fidelity"].items()
+              if isinstance(v, dict) and v.get("ks_mean") is not None}
+    worst_stratum = max(strata, key=lambda k: strata[k]["ks_mean"]) if strata else None
+    sub_floor = ev.get("subgroup_noise_floor", {})
+
+    survival = []
+    for ep in endpoints:
+        e = surv["endpoints"][ep]
+        eq = e["equivalence_vs_holdout"].get(run_id)
+        ref_eq = e.get("equivalence_train_vs_holdout")
+        survival.append(dict(
+            endpoint=ep, logrank_p=e["logrank_vs_holdout"].get(run_id),
+            logrank_ref=e.get("logrank_train_vs_holdout_p"),
+            tost=[(h, v["difference"], v["equivalent"]) for h, v in eq["horizons"].items()] if eq else [],
+            tost_ref=ref_eq.get("equivalent_all_horizons") if isinstance(ref_eq, dict) else None))
+    effects = None
+    if surv and isinstance(surv["effects"].get("synthetic"), dict):
+        effects = surv["effects"]["synthetic"].get(run_id)
+
+    util = _load(package, folder, "utility/DT4H_Utility_TSTR.json")
+    u = dict(gap=[], gap_lr=[], brier=[], subgroup=[], augment=[], baselines=[])
+    for t in (util or {}).get("targets", []):
+        r = next((r for r in t.get("tstr", []) if r["run_id"] == run_id), None)
+        if not r or r.get("auc_gap") is None:
+            continue
+        u["baselines"].append(t["baseline_auc"])
+        u["gap"].append(r["auc_gap"])
+        for key, src in (("gap_lr", "auc_gap_logreg"), ("brier", "brier_gap"),
+                         ("augment", "augmentation_delta_vs_bootstrap")):
+            if r.get(src) is not None:
+                u[key].append(r[src])
+        sg = [v for v in (r.get("subgroup_auc_gap") or {}).values() if v is not None]
+        if sg:
+            u["subgroup"].append(max(sg))
+    mean = lambda xs: sum(xs) / len(xs) if xs else None
+    utility = dict(n_targets=len(u["gap"]), gap=mean(u["gap"]), gap_lr=mean(u["gap_lr"]),
+                   brier=mean(u["brier"]), subgroup=mean(u["subgroup"]),
+                   augment=mean(u["augment"]),
+                   baseline=(min(u["baselines"]), max(u["baselines"])) if u["baselines"] else None)
     return dict(
+        dcr_min=prun["dcr_min"], dcr_median=prun["dcr_median"], nndr=prun["nndr_median"],
+        ref_dcr_min=base["dcr_min"], ref_dcr_median=base["dcr_median"], ref_nndr=base["nndr_median"],
+        mia_dist_ci=mia["attack_auc_ci95"], mia_learned_ci=mia["learned_attack_auc_ci95"],
+        mia_atypical=atyp[0]["attack_auc"] if atyp else None,
+        wass=agg["wasserstein_std"]["mean"], floor_wass=floor["wasserstein_std"]["mean"],
+        miss=agg["missing_rate_mean_abs_diff"], floor_miss=floor["missing_rate_mean_abs_diff"],
+        assoc=[assoc[k]["mean_abs_delta"] for k in kinds],
+        floor_assoc=[assoc_floor[k]["mean_abs_delta"] for k in kinds],
+        fabricated=sum(assoc[k]["fabricated_pairs"] for k in kinds),
+        floor_fabricated=sum(assoc_floor[k]["fabricated_pairs"] for k in kinds),
+        assoc_pairs=sum(assoc[k]["pairs"] for k in kinds),
+        worst_stratum=worst_stratum,
+        worst_stratum_ks=strata[worst_stratum]["ks_mean"] if worst_stratum else None,
+        worst_stratum_floor=(sub_floor.get(worst_stratum) or {}).get("ks_mean") if worst_stratum else None,
+        rules_violated=coh_syn["rules_violated"], rules_violated_real=coh_real["rules_violated"],
+        missing_consequent=coh_syn["consequent_missing_share"],
+        missing_consequent_real=coh_real["consequent_missing_share"],
+        survival=survival, effects=effects, utility=utility,
         run_id=run_id, file=f"DT4H_Synthetic_{run_id}.csv",
         n_train=att["n_members"], n_holdout=att["n_nonmembers"],
         rows=run["output_rows"], columns=gen["training_columns"],
@@ -478,116 +539,251 @@ REFERENCES = [
     "Lopez-Paz D, Oquab M. Revisiting classifier two-sample tests. ICLR. 2017.",
 ]
 
-# (key, name, definition and why it matters, reference value)
-PRIVACY_METRICS = [
-    ("exact", "Exact matches",
-     "Synthetic records identical to a training record on every column. A match would "
-     "publish a real record.", "0"),
-    ("dcr", "Distance to closest record (DCR)",
-     "Share of synthetic records whose Gower distance [6] to the nearest training record "
-     "is below the 5th percentile of that distance for holdout patients [7]. Detects "
-     "memorised or near-copied patients.", "5% expected; limit 10%"),
-    ("mia", "Membership inference, AUC [95% CI]",
-     "Can an attacker holding a real record tell whether it was in the training set "
-     "(members: training; non-members: holdout) [8]? Stronger of a distance-based and a "
-     "learned attack; bootstrap interval. Membership alone reveals a heart-failure "
-     "admission at this hospital.", "0.50 (chance)"),
-    ("eps", "Empirical privacy loss",
-     "Lower bound on epsilon implied by the attack's true- and false-positive rates "
-     "(Clopper-Pearson bounds): the leakage actually observed.", "0"),
-    ("aia", "Attribute inference advantage",
-     "An attacker who knows age, sex and admission year reads a sensitive attribute off "
-     "the most similar synthetic record. Advantage = accuracy for training patients "
-     "minus accuracy for holdout patients; worst attribute shown.", "0"),
-    ("sing", "Singling-out risk",
-     "Anonymeter estimate [5] of how often a predicate isolates one individual, in "
-     "excess of a holdout control. First criterion of WP29 Opinion 05/2014 [1].", "0"),
-    ("link", "Linkability risk",
-     "Anonymeter estimate [5] of how often two partial records of one individual can be "
-     "linked, in excess of a holdout control. Second WP29 criterion [1]; the third, "
-     "inference, is covered by the two attack rows above.", "0"),
-    ("dp", "Differential privacy (epsilon; delta)",
-     "Formal bound on how much any single patient's record can change the output [2]. "
-     "Smaller epsilon is stronger; epsilon = 15 is a permissive budget.", "none required"),
-]
+STRATUM = {"female": "women", "male": "men", "age_under_65": "age < 65",
+           "age_65_79": "age 65-79", "age_80_plus": "age 80+"}
+ENDPOINT = {"all_cause_death": "all-cause death", "hf_rehospitalization": "HF rehospitalisation"}
+SENSITIVE_SHORT = {
+    "cause_of_death_isAllCause_f5a_w5a_first": "death",
+    "ckd_severity_from_calculated_egfr": "CKD",
+    "nyha_nyha_pET": "NYHA", "nyha_nyha": "NYHA",
+}
+f3 = lambda v: "n/a" if v is None else f"{v:.3f}"
+signed = lambda v, d=3: "n/a" if v is None else f"{v:+.{d}f}"
 
-FIDELITY_METRICS = [
-    ("ks", "Numeric marginals, mean KS",
-     "Two-sample Kolmogorov-Smirnov statistic between training and synthetic values, "
-     "averaged over numeric columns (0 = identical)."),
-    ("tvd", "Categorical marginals, mean TVD",
-     "Total variation distance between training and synthetic category frequencies, "
-     "averaged over categorical columns (0 = identical)."),
-    ("c2st", "Joint distribution, C2ST AUC",
-     "AUC of a classifier trained to separate real from synthetic records [9] "
-     "(0.50 = indistinguishable). Captures everything the marginals miss, including "
-     "relationships between variables."),
-    ("rows", "Clinical coherence, records with a violation",
-     "Implication rules that hold in the training data (for example, a death flag "
-     "implies a time to death) are checked on every record; share of records breaking "
-     "at least one."),
-    ("rate", "Clinical coherence, violations per rule check",
-     "Same rules, counted per applicable check. This is the statistic the release gate "
-     "uses."),
-]
+
+def ci_cell(auc, ci, colour=True):
+    text = f"{auc:.3f} [{ci[0]:.3f}, {ci[1]:.3f}]"
+    if not colour:
+        return text
+    return (text, "attention") if round(ci[0], 2) > 0.50 else (text, "ok")
 
 
 def mia_cell(f):
-    lo, hi = f["mia_ci"]
-    text = f"{f['mia_auc']:.3f} [{lo:.3f}, {hi:.3f}]"
-    return (text, "attention") if round(lo, 2) > 0.50 else (text, "ok")
+    return ci_cell(f["mia_auc"], f["mia_ci"])
 
 
-def privacy_value(key, f):
-    if key == "exact":
-        return (str(f["exact"]), "ok" if f["exact"] == 0 else "fail")
-    if key == "dcr":
-        return (pct(f["closer"]), closeness_reading(f)[0])
-    if key == "mia":
-        return mia_cell(f)
-    if key == "eps":
-        return f"{f['eps_hat']:.2f}"
-    if key == "aia":
-        w = max(f["aia"], key=lambda a: a["adv"])
-        return f"{100 * w['adv']:+.1f} pp ({SENSITIVE_SHORT.get(w['name'], w['name'])})"
-    if key == "sing":
-        return pct(f["singling"])
-    if key == "link":
-        return pct(f["linkability"])
-    if key == "dp":
-        return f"{f['epsilon']:g}; {f['delta']:.1e}" if f["is_dp"] else "none"
-
-
-SENSITIVE_SHORT = {
-    "cause_of_death_isAllCause_f5a_w5a_first": "5-year death",
-    "ckd_severity_from_calculated_egfr": "CKD severity",
-    "nyha_nyha_pET": "NYHA class", "nyha_nyha": "NYHA class",
-}
-
-
-def fidelity_value(key, f):
-    if key == "ks":
-        return f"{f['ks']:.3f}"
-    if key == "tvd":
-        return f"{f['tvd']:.3f}"
-    if key == "c2st":
-        return f"{f['c2st']:.3f}"
-    if key == "rows":
-        return pct(f["viol_rows"])
-    if key == "rate":
-        v = f["verdicts"]
-        status = ("ok" if f["check_rate"] <= v["release"]["coherence_limit"] else
-                  "attention" if f["check_rate"] <= v["controlled"]["coherence_limit"] else "fail")
-        return (pct(f["check_rate"], 2), status)
-
-
-def fidelity_reference(key, f):
+def coherence_rate_cell(f):
     v = f["verdicts"]
-    return {"ks": f"{f['floor_ks']:.3f}", "tvd": f"{f['floor_tvd']:.3f}",
-            "c2st": f"{f['floor_c2st']:.3f}", "rows": pct(f["viol_rows_real"]),
-            "rate": f"{pct(f['check_rate_real'], 3)}; limits "
-                    f"{pct(v['release']['coherence_limit'], 2)} / "
-                    f"{pct(v['controlled']['coherence_limit'], 2)}"}[key]
+    status = ("ok" if f["check_rate"] <= v["release"]["coherence_limit"] else
+              "attention" if f["check_rate"] <= v["controlled"]["coherence_limit"] else "fail")
+    return (pct(f["check_rate"], 2), status)
+
+
+# One entry per metric: key, name, definition (what it measures and why it
+# matters), reference value for a file, value for a file. The same list
+# drives the hospital tables and the central definitions table.
+def M(key, name, definition, ref, value):
+    return dict(key=key, name=name, definition=definition, ref=ref, value=value)
+
+
+GROUPS = [
+    ("Privacy: similarity to real records", "Reference", [
+        M("exact", "Exact matches",
+          "Synthetic records identical to a training record on every column. A match "
+          "would publish a real record.",
+          lambda f: "0", lambda f: (str(f["exact"]), "ok" if f["exact"] == 0 else "fail")),
+        M("dcr", "DCR share below holdout 5th percentile",
+          "Distance to closest record (DCR): Gower distance [6] from a synthetic record to "
+          "its nearest training record. Share of records below the 5th percentile of the "
+          "same distance for holdout patients [7]. Detects memorised or near-copied "
+          "patients.",
+          lambda f: "5% expected; limit 10%",
+          lambda f: (pct(f["closer"]), closeness_reading(f)[0])),
+        M("dcr_min", "Minimum DCR",
+          "Closest approach of any synthetic record to a training record, against the "
+          "closest approach of a real unseen patient.",
+          lambda f: f3(f["ref_dcr_min"]), lambda f: f3(f["dcr_min"])),
+        M("dcr_med", "Median DCR",
+          "Typical distance to the nearest training record. A file much closer than "
+          "holdout patients would indicate overfitting.",
+          lambda f: f3(f["ref_dcr_median"]), lambda f: f3(f["dcr_median"])),
+        M("nndr", "Median NNDR",
+          "Nearest-neighbour distance ratio: distance to the nearest training record "
+          "divided by distance to the second nearest. Values near 1 mean a record is not "
+          "singularly close to one patient.",
+          lambda f: f3(f["ref_nndr"]), lambda f: f3(f["nndr"])),
+    ]),
+    ("Privacy: attacks", "Reference", [
+        M("mia_dist", "Membership inference, distance attack: AUC [95% CI]",
+          "Can an attacker holding a real record tell whether it was in the training set "
+          "[8]? Records are scored by distance to the nearest synthetic record; members "
+          "are training patients, non-members holdout patients; bootstrap interval. "
+          "Membership alone reveals a heart-failure admission at this hospital.",
+          lambda f: "0.50 (chance)", lambda f: ci_cell(f["mia_dist"], f["mia_dist_ci"])),
+        M("mia_learned", "Membership inference, learned attack: AUC [95% CI]",
+          "Same question with a cross-validated classifier on the nearest and "
+          "second-nearest synthetic distances and their ratio; a strictly stronger "
+          "attacker.",
+          lambda f: "0.50 (chance)", lambda f: ci_cell(f["mia_learned"], f["mia_learned_ci"])),
+        M("mia_atyp", "Membership inference, most atypical quartile: AUC",
+          "Distance attack restricted to the 25% of patients furthest from other "
+          "patients. Outliers are the most exposed to re-identification.",
+          lambda f: "0.50 (chance)", lambda f: f3(f["mia_atypical"])),
+        M("eps", "Empirical privacy loss",
+          "Lower bound on epsilon implied by the attacks' true- and false-positive rates "
+          "(Clopper-Pearson bounds): the leakage actually observed.",
+          lambda f: "0", lambda f: f"{f['eps_hat']:.2f}"),
+        M("aia", "Attribute inference advantage (percentage points)",
+          "An attacker who knows age, sex and admission year reads a sensitive attribute "
+          "(five-year death, CKD severity, NYHA class) off the most similar synthetic "
+          "record. Advantage = accuracy for training patients minus accuracy for holdout "
+          "patients.",
+          lambda f: "0",
+          lambda f: "; ".join(f"{SENSITIVE_SHORT.get(a['name'], a['name'])} {100 * a['adv']:+.1f}"
+                              for a in f["aia"])),
+        M("sing", "Singling-out risk",
+          "Anonymeter estimate [5] of how often a predicate isolates one individual, in "
+          "excess of a holdout control. First criterion of WP29 Opinion 05/2014 [1].",
+          lambda f: "0", lambda f: pct(f["singling"])),
+        M("link", "Linkability risk",
+          "Anonymeter estimate [5] of how often two partial records of one individual can "
+          "be linked, in excess of a holdout control. Second WP29 criterion [1]; the "
+          "third, inference, is covered by the attack rows above.",
+          lambda f: "0", lambda f: pct(f["linkability"])),
+        M("dp", "Differential privacy (epsilon; delta)",
+          "Formal bound on how much any single patient's record can change the output "
+          "[2]. Smaller epsilon is stronger; epsilon = 15 is a permissive budget.",
+          lambda f: "none required",
+          lambda f: f"{f['epsilon']:g}; {f['delta']:.1e}" if f["is_dp"] else "none"),
+    ]),
+    ("Fidelity: marginal distributions", "Real vs real", [
+        M("ks", "Numeric columns, mean KS statistic",
+          "Two-sample Kolmogorov-Smirnov statistic between training and synthetic values, "
+          "averaged over numeric columns (0 = identical).",
+          lambda f: f3(f["floor_ks"]), lambda f: f3(f["ks"])),
+        M("wass", "Numeric columns, mean Wasserstein distance",
+          "Earth-mover distance in units of the real standard deviation; sensitive to how "
+          "far values are displaced, where KS is not.",
+          lambda f: f3(f["floor_wass"]), lambda f: f3(f["wass"])),
+        M("tvd", "Categorical columns, mean TVD",
+          "Total variation distance between category frequencies, averaged over "
+          "categorical columns (0 = identical).",
+          lambda f: f3(f["floor_tvd"]), lambda f: f3(f["tvd"])),
+        M("miss", "Missingness, mean absolute difference",
+          "Difference in the share of missing values per column. Missingness is clinical "
+          "information (a test not ordered) and is modelled, not imputed.",
+          lambda f: f3(f["floor_miss"]), lambda f: f3(f["miss"])),
+    ]),
+    ("Fidelity: joint structure", "Real vs real", [
+        M("assoc", "Pairwise association error",
+          "Mean absolute difference between real and synthetic association for every "
+          "column pair: Spearman correlation (numeric-numeric) / Cramer's V "
+          "(categorical-categorical) / correlation ratio (numeric-categorical).",
+          lambda f: " / ".join(f3(v) for v in f["floor_assoc"]),
+          lambda f: " / ".join(f3(v) for v in f["assoc"])),
+        M("fabricated", "Fabricated associations",
+          "Column pairs nearly independent in real data (|association| < 0.1) that are "
+          "strongly associated in the synthetic file (> 0.5). These would mislead an "
+          "analyst into a finding that does not exist.",
+          lambda f: str(f["floor_fabricated"]),
+          lambda f: f"{f['fabricated']:,} of {f['assoc_pairs']:,} pairs"),
+        M("c2st", "Classifier two-sample test, AUC",
+          "AUC of a classifier trained to separate real from synthetic records [9] "
+          "(0.50 = indistinguishable). Captures every remaining difference in the joint "
+          "distribution.",
+          lambda f: f3(f["floor_c2st"]), lambda f: f3(f["c2st"])),
+        M("subgroup", "Subgroup fidelity, worst stratum",
+          "Mean KS within sex and age strata, for the stratum the file fits worst, with "
+          "that stratum's real-versus-real value. Checks that minorities are not "
+          "represented worse.",
+          lambda f: "per stratum",
+          lambda f: "n/a" if f["worst_stratum"] is None else
+          f"{f['worst_stratum_ks']:.3f} ({STRATUM.get(f['worst_stratum'], f['worst_stratum'])}; "
+          f"real {f3(f['worst_stratum_floor'])})"),
+    ]),
+    ("Clinical coherence", "Holdout", [
+        M("rate", "Violations per rule check",
+          "Implication rules that hold in the training data (for example, a death flag "
+          "implies a time to death) are checked on every record. Share of applicable "
+          "checks violated; the statistic the release gate uses.",
+          lambda f: f"{pct(f['check_rate_real'], 3)}; limits "
+                    f"{pct(f['verdicts']['release']['coherence_limit'], 2)} / "
+                    f"{pct(f['verdicts']['controlled']['coherence_limit'], 2)}",
+          coherence_rate_cell),
+        M("rows", "Records with at least one violation",
+          "Share of records that break one or more rules: what a researcher browsing "
+          "records would encounter.",
+          lambda f: pct(f["viol_rows_real"]), lambda f: pct(f["viol_rows"])),
+        M("rules_violated", "Rules violated at least once",
+          "How many distinct rules are broken somewhere in the file.",
+          lambda f: f"{f['rules_violated_real']} of {f['rules']}",
+          lambda f: f"{f['rules_violated']} of {f['rules']}"),
+        M("evasion", "Checks with a missing consequent",
+          "Share of applicable checks that cannot be decided because the consequent is "
+          "missing. A generator could lower its violation rate by emitting missing "
+          "values; this row guards against that.",
+          lambda f: pct(f["missing_consequent_real"]), lambda f: pct(f["missing_consequent"])),
+    ]),
+]
+
+SURVIVAL_DEFS = [
+    ("Log-rank p-value",
+     "Log-rank test of the synthetic Kaplan-Meier curve against the holdout curve. A "
+     "small p-value indicates a different survival pattern; the reference is the same "
+     "test between training and holdout patients."),
+    ("Equivalence at 1, 3 and 5 years",
+     "Two one-sided tests (TOST) of whether synthetic and holdout event-free proportions "
+     "differ by less than 5 percentage points. Differences are synthetic minus holdout; "
+     "'equivalent' requires all three horizons."),
+    ("Effect replication",
+     "A regression of the outcome on age, sex, NYHA class, eGFR, sodium and systolic "
+     "pressure is fitted on real and on synthetic data. Agreement in the sign of the "
+     "coefficients, and mean absolute coefficient error."),
+]
+
+UTILITY_DEFS = [
+    ("TSTR AUC gap",
+     "Train on synthetic, test on real: AUC of a gradient-boosting classifier trained on real training "
+     "data minus the AUC of the same classifier trained on the synthetic file, both "
+     "tested on holdout patients; mean over the outcome targets available at the site. "
+     "0 = as useful as real data; positive = synthetic is worse."),
+    ("TSTR AUC gap, logistic regression", "Same comparison with a linear model, which "
+     "depends on marginal effects more than on interactions."),
+    ("Brier score gap", "Same comparison for calibration (0 = as well calibrated)."),
+    ("Worst-subgroup AUC gap", "Largest TSTR gap across sex and age strata: whether "
+     "usefulness is lost unevenly."),
+    ("Augmentation effect", "Change in AUC when the synthetic records are added to the "
+     "real training data, relative to adding a bootstrap resample of the same size. "
+     "Positive = the synthetic data add information."),
+]
+
+
+def survival_rows(A, B):
+    """Rows of the hospital survival table: one block per endpoint."""
+    rows = []
+    for i, sa in enumerate(A["survival"]):
+        sb = B["survival"][i]
+        ep = ENDPOINT.get(sa["endpoint"], sa["endpoint"])
+
+        def tost(s):
+            if not s["tost"]:
+                return "n/a"
+            diffs = " / ".join(f"{100 * d:+.1f}" for _, d, _ in s["tost"])
+            n = sum(1 for *_, ok in s["tost"] if ok)
+            return f"{diffs} pp; equivalent at {n} of {len(s['tost'])}"
+        ref_eq = {True: "equivalent", False: "not equivalent", None: "n/a"}[sa["tost_ref"]]
+        rows.append([f"{ep}: {SURVIVAL_DEFS[0][0].lower()}", f3(sa["logrank_ref"]),
+                     f3(sa["logrank_p"]), f3(sb["logrank_p"])])
+        rows.append([f"{ep}: {SURVIVAL_DEFS[1][0].lower()}", ref_eq, tost(sa), tost(sb)])
+
+    def eff(f):
+        e = f["effects"]
+        if not e or "sign_agreement" not in e:
+            return "not estimable"
+        kind = "Cox" if "cox" in e.get("model", "") else "logistic"
+        return f"sign {e['sign_agreement']}; error {e['mean_abs_coef_error']:.3f} ({kind})"
+    if A["survival"]:
+        rows.append([SURVIVAL_DEFS[2][0], "sign all; error 0", eff(A), eff(B)])
+    return rows
+
+
+def utility_rows(A, B):
+    ua, ub = A["utility"], B["utility"]
+    base = ua["baseline"] or ub["baseline"]
+    ref = f"0 (real AUC {base[0]:.2f} to {base[1]:.2f})" if base else "0"
+    keys = ("gap", "gap_lr", "brier", "subgroup", "augment")
+    return [[UTILITY_DEFS[i][0], ref if i == 0 else "0", signed(ua[k]), signed(ub[k])]
+            for i, k in enumerate(keys)]
 
 
 LEGEND = ("Shading marks results that have a defined criterion. Green: criterion met. "
@@ -631,6 +827,11 @@ def add_references(rep):
 
 # ------------------------------------------------------------- site report
 
+def group_rows(metrics, A, B):
+    return [[(m["name"], m["definition"]), m["ref"](A), m["value"](A), m["value"](B)]
+            for m in metrics]
+
+
 def build_site_report(site, today, out_dir):
     A, B = site["files"][MST], site["files"][TVAE]
     files = [A, B]
@@ -645,7 +846,6 @@ def build_site_report(site, today, out_dir):
     if notes:
         rep.box("Note for the sender. Resolve and remove this box before sending.", notes)
 
-    # 1 ------------------------------------------------------------------
     rep.h1("1. Summary and decision requested")
     proposed = [f for f in files if f["verdicts"]["controlled"]["passed"]]
     if proposed:
@@ -658,7 +858,8 @@ def build_site_report(site, today, out_dir):
                "criteria.")
     rep.p(f"Two synthetic files of {A['rows']:,} records each were generated from "
           f"{n_total:,} patients ({A['n_train']:,} training, {A['n_holdout']:,} holdout) "
-          f"and evaluated for privacy, fidelity and clinical coherence. {ask}")
+          f"and evaluated for privacy, fidelity, clinical coherence, survival and "
+          f"downstream utility. {ask}")
     rep.table(
         ["File", "Generator", "Formal privacy guarantee", "Open release", "Controlled access",
          "Proposal"],
@@ -672,32 +873,39 @@ def build_site_report(site, today, out_dir):
         rep.p("Points for the DPO's attention:")
         rep.bullets(att)
 
-    # 2 ------------------------------------------------------------------
     rep.h1("2. Data and methods")
     rep.p(methods_text(A))
 
-    # 3 ------------------------------------------------------------------
-    rep.h1("3. Privacy results")
-    rows = []
-    for key, name, definition, ref in PRIVACY_METRICS:
-        rows.append([(name, definition), ref, privacy_value(key, A), privacy_value(key, B)])
-    rep.metric_table(["Metric and definition", "Reference", "File A (MST)", "File B (TVAE)"],
-                     rows, [8.0, 2.2, 2.6, 2.6])
-    rep.p(LEGEND, italic=True, size=8.5)
+    rep.h1("3. Results")
+    rep.p("Each table gives the metric with its definition, the reference value (the "
+          "same statistic for real patients, or the value expected by construction) and "
+          "the result for each file. " + LEGEND, size=9)
+    widths = [8.2, 2.6, 2.4, 2.4]
+    for n, (title, ref_head, metrics) in enumerate(GROUPS, 1):
+        rep.h2(f"3.{n} {title}")
+        rep.metric_table(["Metric and definition", ref_head, "File A (MST)", "File B (TVAE)"],
+                         group_rows(metrics, A, B), widths)
 
-    # 4 ------------------------------------------------------------------
-    rep.h1("4. Fidelity and clinical coherence")
-    rows = []
-    for key, name, definition in FIDELITY_METRICS:
-        if key == "rows":
-            definition = definition.replace("Implication rules", f"{A['rules']} implication rules")
-        rows.append([(name, definition), fidelity_reference(key, A), fidelity_value(key, A),
-                     fidelity_value(key, B)])
-    rep.metric_table(["Metric and definition", "Real vs real (holdout)", "File A (MST)",
-                      "File B (TVAE)"], rows, [8.0, 2.6, 2.4, 2.4])
+    n = len(GROUPS) + 1
+    rep.h2(f"3.{n} Survival")
+    if A["survival"]:
+        rep.p(" ".join(f"{name}: {text}" for name, text in SURVIVAL_DEFS), size=8.5)
+        rep.table(["Endpoint and metric", "Train vs holdout", "File A (MST)", "File B (TVAE)"],
+                  survival_rows(A, B), [5.2, 2.6, 3.9, 3.9], font=8.5)
+    else:
+        rep.p("Not evaluated at this site: no usable time-to-event endpoint reached the "
+              "survival step.")
+    rep.h2(f"3.{n + 1} Downstream utility")
+    if A["utility"]["n_targets"] or B["utility"]["n_targets"]:
+        rep.p(" ".join(f"{name}: {text}" for name, text in UTILITY_DEFS)
+              + f" Outcome targets evaluated: {max(A['utility']['n_targets'], B['utility']['n_targets'])}.",
+              size=8.5)
+        rep.table(["Metric", "Reference", "File A (MST)", "File B (TVAE)"],
+                  utility_rows(A, B), [5.2, 4.4, 3.0, 3.0], font=8.5)
+    else:
+        rep.p("Not estimable at this site: no outcome target had enough labelled cases.")
 
-    # 5 ------------------------------------------------------------------
-    rep.h1("5. Release gate")
+    rep.h1("4. Release gate")
     rep.p(GATE_TEXT)
     rows = []
     for f in files:
@@ -718,8 +926,7 @@ def build_site_report(site, today, out_dir):
     if extra:
         rep.p(" ".join(extra), italic=True, size=9)
 
-    # 6 ------------------------------------------------------------------
-    rep.h1("6. Interpretation and limitations")
+    rep.h1("5. Interpretation and limitations")
     interp = []
     if all(f["exact"] == 0 for f in files):
         interp.append("No synthetic record reproduces a training record.")
@@ -727,22 +934,24 @@ def build_site_report(site, today, out_dir):
         lab = f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})"
         lo, hi = f["mia_ci"]
         if round(lo, 2) > 0.50:
-            interp.append(f"{lab}: membership inference is above chance "
-                          f"(AUC {f['mia_auc']:.2f}, interval {lo:.2f} to {hi:.2f}). "
-                          f"The effect is small but statistically distinguishable from "
-                          f"0.50, and it is not part of the gate.")
+            interp.append(f"{lab}: membership inference is above chance (stronger attack "
+                          f"AUC {f['mia_auc']:.2f}, interval {lo:.2f} to {hi:.2f}). The "
+                          f"effect is small but distinguishable from 0.50, and it is not "
+                          f"part of the gate.")
         if f["closer"] > f["verdicts"]["controlled"]["distance_limit"]:
             interp.append(f"{lab}: {pct(f['closer'])} of records lie below the holdout "
                           f"DCR threshold, more than twice the 5% expected for unseen "
                           f"patients. The file is not proposed for release.")
-    interp.append(f"File A reproduces categorical marginals close to the real-versus-real "
-                  f"reference (TVD {A['tvd']:.3f} against {A['floor_tvd']:.3f}) but not "
-                  f"numeric ones (KS {A['ks']:.3f} against {A['floor_ks']:.3f}); File B "
-                  f"is closer on numeric marginals (KS {B['ks']:.3f}). Both are "
-                  f"distinguishable from real data (C2ST {A['c2st']:.2f} and "
-                  f"{B['c2st']:.2f}) and violate clinical rules far more often than real "
-                  f"patients, so they suit method development and teaching and do not "
-                  f"replace real data for inference.")
+    interp.append(f"File A reproduces categorical marginals and missingness close to the "
+                  f"real-versus-real reference (TVD {A['tvd']:.3f} against "
+                  f"{A['floor_tvd']:.3f}) but not numeric marginals (KS {A['ks']:.3f} "
+                  f"against {A['floor_ks']:.3f}), and it fabricates {A['fabricated']:,} "
+                  f"associations (File B: {B['fabricated']:,}). File B is closer on "
+                  f"numeric marginals (KS {B['ks']:.3f}).")
+    interp.append(f"Both files are distinguishable from real data (C2ST {A['c2st']:.2f} "
+                  f"and {B['c2st']:.2f}) and violate clinical rules far more often than "
+                  f"real patients. They suit method development, testing and teaching; "
+                  f"they do not replace real data for inference.")
     rep.bullets(interp)
     limits = [
         "Attack results are lower bounds on risk: they show what these attacks achieve, "
@@ -754,13 +963,10 @@ def build_site_report(site, today, out_dir):
         "independently replicated.",
     ]
     limits += [a for a in att if a.startswith(("Only", "The cohort"))]
-    if not A["endpoints"]:
-        limits.append("Survival fidelity was not evaluated at this site.")
     rep.bullets(limits)
 
-    # 7 ------------------------------------------------------------------
-    rep.h1("7. Open points and decision")
-    opens = [
+    rep.h1("6. Open points and decision")
+    rep.bullets([
         "Confirm that the public domain declaration (numeric bounds) used for File A was "
         "reviewed at this site before fitting, and attach it; the differential-privacy "
         "guarantee depends on it.",
@@ -768,8 +974,7 @@ def build_site_report(site, today, out_dir):
         "eligible applicants, data-use agreement, hosting and retention.",
         "This report covers the structured files. The linked synthetic clinical notes "
         "are evaluated separately.",
-    ]
-    rep.bullets(opens)
+    ])
     if proposed:
         rep.table(["File", "Approved for controlled access", "Not approved",
                    "Conditions or comments"],
@@ -785,6 +990,28 @@ def build_site_report(site, today, out_dir):
 
 
 # ---------------------------------------------------------- central report
+
+def metric(key):
+    return next(m for _, _, ms in GROUPS for m in ms if m["key"] == key)
+
+
+def cross_site(rep, sites, header, keys, widths, with_ref=(), font=7.5):
+    """One row per hospital and file; a column per metric key. Keys listed in
+    with_ref are shown as 'value (reference)'."""
+    rows = []
+    for s in sites:
+        for rid in (MST, TVAE):
+            f = s["files"][rid]
+            row = [s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})"]
+            for k in keys:
+                v = metric(k)["value"](f)
+                if k in with_ref:
+                    ref = metric(k)["ref"](f)
+                    v = (f"{v[0]} ({ref})", v[1]) if isinstance(v, tuple) else f"{v} ({ref})"
+                row.append(v)
+            rows.append(row)
+    rep.table(["Hospital", "File"] + header, rows, [1.9, 1.5] + widths, font=font)
+
 
 def build_central_report(sites, today, out_dir):
     rep = Report("Synthetic heart-failure data",
@@ -838,40 +1065,86 @@ def build_central_report(sites, today, out_dir):
               [2.6, 1.8, 1.8, 1.8, 2.2, 2.2, 2.2], font=8.5)
 
     rep.h1("3. Metrics")
-    rows = [[(name, definition), ref] for _, name, definition, ref in PRIVACY_METRICS]
-    rows += [[(name, definition), "train vs holdout"] for _, name, definition in FIDELITY_METRICS]
-    rep.metric_table(["Metric and definition", "Reference value"], rows, [12.4, 3.0])
+    rep.p("Reference values are the same statistic for real patients (training against "
+          "holdout) or the value expected by construction.", size=9)
+    for title, _, metrics in GROUPS:
+        rep.metric_table([title, "Reference"],
+                         [[(m["name"], m["definition"]),
+                           {"Reference": m["ref"](A0) if m["key"] in ("exact", "dcr", "mia_dist", "mia_learned", "mia_atyp", "eps", "aia", "sing", "link", "dp") else "holdout"}["Reference"]]
+                          for m in metrics], [12.6, 3.0])
+    rep.metric_table(["Survival", "Reference"],
+                     [[(n, t), "train vs holdout"] for n, t in SURVIVAL_DEFS], [12.6, 3.0])
+    rep.metric_table(["Downstream utility", "Reference"],
+                     [[(n, t), "0"] for n, t in UTILITY_DEFS], [12.6, 3.0])
 
-    rep.h1("4. Privacy results")
-    rows = []
-    for s in sites:
-        for rid in (MST, TVAE):
-            f = s["files"][rid]
-            rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})",
-                         privacy_value("exact", f), privacy_value("dcr", f), mia_cell(f),
-                         f"{100 * max(a['adv'] for a in f['aia']):+.1f}",
-                         pct(f["singling"]), pct(f["linkability"])])
-    rep.table(["Hospital", "File", "Exact matches", "DCR share", "Membership AUC [95% CI]",
-               "Attribute advantage (pp)", "Singling out", "Linkability"],
-              rows, [2.0, 1.6, 1.4, 1.5, 3.6, 2.0, 1.6, 1.6], font=8)
-    rep.p(LEGEND, italic=True, size=8.5)
+    rep.h1("4. Results")
+    rep.p(LEGEND + " Values in brackets are the hospital's own reference.", italic=True, size=8.5)
+    rep.h2("4.1 Privacy: similarity to real records")
+    cross_site(rep, sites, ["Exact matches", "DCR share (5% expected)", "Minimum DCR (holdout)",
+                            "Median DCR (holdout)", "Median NNDR (holdout)"],
+               ["exact", "dcr", "dcr_min", "dcr_med", "nndr"], [1.6, 2.2, 2.8, 2.8, 2.8],
+               with_ref=("dcr_min", "dcr_med", "nndr"), font=8)
+    rep.h2("4.2 Privacy: attacks")
+    cross_site(rep, sites, ["Membership, distance attack AUC [95% CI]",
+                            "Membership, learned attack AUC [95% CI]", "Most atypical quartile",
+                            "Empirical epsilon", "Attribute advantage (pp)", "Singling out",
+                            "Linkability"],
+               ["mia_dist", "mia_learned", "mia_atyp", "eps", "aia", "sing", "link"],
+               [2.6, 2.6, 1.3, 1.2, 2.5, 1.1, 1.1], font=7)
+    rep.h2("4.3 Fidelity: marginal distributions")
+    cross_site(rep, sites, ["Mean KS (real)", "Mean Wasserstein (real)", "Mean TVD (real)",
+                            "Missingness difference (real)"],
+               ["ks", "wass", "tvd", "miss"], [3.0, 3.0, 3.0, 3.2],
+               with_ref=("ks", "wass", "tvd", "miss"), font=8)
+    rep.h2("4.4 Fidelity: joint structure")
+    cross_site(rep, sites, ["Association error: num-num / cat-cat / num-cat",
+                            "Fabricated associations", "C2ST AUC (real)", "Worst stratum KS"],
+               ["assoc", "fabricated", "c2st", "subgroup"], [3.4, 2.8, 2.2, 3.8],
+               with_ref=("c2st",), font=7.5)
+    rep.h2("4.5 Clinical coherence")
+    cross_site(rep, sites, ["Violations per rule check (holdout; limits open / controlled)",
+                            "Records with a violation (holdout)", "Rules violated",
+                            "Missing consequent (holdout)"],
+               ["rate", "rows", "rules_violated", "evasion"], [4.6, 2.8, 2.0, 2.8],
+               with_ref=("rate", "rows", "evasion"), font=7.5)
 
-    rep.h1("5. Fidelity and clinical coherence")
+    rep.h2("4.6 Survival")
     rows = []
     for s in sites:
         A, B = s["files"][MST], s["files"][TVAE]
-        rows.append([s["short"], f"{A['floor_ks']:.3f}", f"{A['ks']:.3f}", f"{B['ks']:.3f}",
-                     f"{A['floor_tvd']:.3f}", f"{A['tvd']:.3f}", f"{B['tvd']:.3f}",
-                     pct(A["viol_rows_real"]), pct(A["viol_rows"]), pct(B["viol_rows"])])
-    rep.table(["Hospital", "KS: real", "A", "B", "TVD: real", "A", "B",
-               "Records with violation: real", "A", "B"],
-              rows, [2.2, 1.4, 1.2, 1.2, 1.4, 1.2, 1.2, 2.2, 1.3, 1.3], font=8)
-    rep.p("'Real' is the same statistic between training and holdout patients. It grows "
-          "as cohorts shrink, so each file is compared with its own hospital's reference. "
-          f"C2ST AUC is at least {min(f['c2st'] for _, f in all_files):.2f} for every file.",
-          italic=True, size=8.5)
+        if not A["survival"]:
+            rows.append([s["short"], "not evaluated", "", "", "", ""])
+            continue
+        for i, sa in enumerate(A["survival"]):
+            sb = B["survival"][i]
+            n_eq = lambda x: f"{sum(1 for *_, ok in x['tost'] if ok)} of {len(x['tost'])}" if x["tost"] else "n/a"
+            ref = {True: "equivalent", False: "not equivalent", None: "n/a"}[sa["tost_ref"]]
+            rows.append([s["short"] if i == 0 else "", ENDPOINT.get(sa["endpoint"], sa["endpoint"]),
+                         f"{f3(sa['logrank_ref'])}; {ref}",
+                         f"{f3(sa['logrank_p'])}; {n_eq(sa)}", f"{f3(sb['logrank_p'])}; {n_eq(sb)}",
+                         ""])
+    rep.table(["Hospital", "Endpoint", "Train vs holdout: log-rank p; TOST",
+               "File A: log-rank p; horizons equivalent", "File B: log-rank p; horizons equivalent", ""],
+              [r[:5] + [""] for r in rows], [2.2, 3.2, 3.6, 3.6, 3.6, 0.1], font=8)
 
-    rep.h1("6. Release gate")
+    rep.h2("4.7 Downstream utility")
+    rows = []
+    for s in sites:
+        for rid in (MST, TVAE):
+            u = s["files"][rid]["utility"]
+            base = u["baseline"]
+            rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})",
+                         f"{u['n_targets']}" + (f" (real AUC {base[0]:.2f} to {base[1]:.2f})" if base else ""),
+                         signed(u["gap"]), signed(u["gap_lr"]), signed(u["brier"]),
+                         signed(u["subgroup"]), signed(u["augment"])])
+    rep.table(["Hospital", "File", "Targets", "TSTR AUC gap", "Logistic gap", "Brier gap",
+               "Worst subgroup gap", "Augmentation"],
+              rows, [1.9, 1.5, 3.6, 1.7, 1.7, 1.5, 1.9, 1.8], font=8)
+    rep.p("Outcome targets are selected per hospital from the labels available there, so "
+          "utility figures are not comparable between hospitals. Where the real-data AUC "
+          "is close to 0.5 the gap carries little information.", italic=True, size=8.5)
+
+    rep.h1("5. Release gate")
     rep.p(GATE_TEXT)
     rows = []
     for s in sites:
@@ -881,20 +1154,22 @@ def build_central_report(sites, today, out_dir):
             why = ("; ".join(v["controlled"]["reasons"]) if not v["controlled"]["passed"]
                    else "; ".join(v["release"]["reasons"]) if not v["release"]["passed"] else "none")
             rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})",
-                         fidelity_value("rate", f),
+                         coherence_rate_cell(f),
                          f"{pct(v['release']['coherence_limit'], 2)} / {pct(v['controlled']['coherence_limit'], 2)}",
-                         privacy_value("dcr", f), verdict_cell(v["release"]),
+                         (pct(f["closer"]), closeness_reading(f)[0]), verdict_cell(v["release"]),
                          verdict_cell(v["controlled"]), why])
     rep.table(["Hospital", "File", "Violations per rule check", "Limits (open / controlled)",
                "DCR share (limit 10%)", "Open release", "Controlled access", "Failed criterion"],
               rows, [2.0, 1.6, 1.9, 2.4, 1.8, 1.9, 1.9, 2.3], font=8)
 
-    rep.h1("7. Findings and limitations")
+    rep.h1("6. Findings and limitations")
     close_fail = [f"{s['short']} {FILE_LABEL[f['run_id']]} ({pct(f['closer'])})"
                   for s, f in all_files if closeness_reading(f)[0] == "fail"]
     mia_att = [(s, f) for s, f in all_files if round(f["mia_ci"][0], 2) > 0.50]
     mst_close = [s["short"] for s in sites if s["files"][MST]["closer"] > 0]
     few = [f"{s['short']} ({s['files'][MST]['rules']})" for s in sites if s["files"][MST]["rules"] < 200]
+    fab_a = [s["files"][MST]["fabricated"] for s in sites]
+    fab_b = [s["files"][TVAE]["fabricated"] for s in sites]
     out = ["No file reproduces a training record."]
     if close_fail:
         out.append("DCR share exceeds the 10% limit for " + "; ".join(close_fail)
@@ -917,6 +1192,11 @@ def build_central_report(sites, today, out_dir):
                f"percentage points, singling-out risk at most "
                f"{pct(max(f['singling'] or 0 for _, f in all_files))} and linkability at "
                f"most {pct(max(f['linkability'] or 0 for _, f in all_files))}.")
+    out.append(f"The two generators have complementary profiles at every hospital. File A "
+               f"(MST) reproduces categorical marginals and missingness near the "
+               f"real-versus-real reference but not numeric marginals, and fabricates "
+               f"{min(fab_a):,} to {max(fab_a):,} associations; File B (TVAE) has the "
+               f"better numeric marginals and fabricates {min(fab_b):,} to {max(fab_b):,}.")
     out.append("Every file is distinguishable from real data and violates clinical rules "
                "far more often than real patients. The files suit method development, "
                "testing and teaching; they do not replace real data for inference.")
@@ -929,7 +1209,7 @@ def build_central_report(sites, today, out_dir):
                   if few else ""))
     rep.bullets(out)
 
-    rep.h1("8. Open points")
+    rep.h1("7. Open points")
     rep.bullets([
         "Each hospital should confirm that the public domain declaration used for File A "
         "was reviewed there before fitting, and attach it.",
