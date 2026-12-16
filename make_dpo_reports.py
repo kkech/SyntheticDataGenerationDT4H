@@ -8,9 +8,10 @@ Reads the aggregate evaluation reports of every site (attacks, privacy
 distances, coherence audit, fidelity, generation summary, release-gate
 reports) and writes one Word document per hospital plus one central
 overview. Every number in the documents is read from those reports;
-nothing is typed in by hand. The documents explain each check in
-non-technical terms: the question it answers, why it matters, what a
-good result looks like, and what was found.
+nothing is typed in by hand. The documents are short and written in a
+scientific register: each metric is named, defined in one or two
+sentences with its reference value and a literature reference, and
+reported next to the result.
 
 No patient data is read: the inputs are the same aggregate reports that
 are shared between sites.
@@ -234,22 +235,21 @@ def attention_points(site):
         f = site["files"][rid]
         lab = f"{FILE_LABEL[rid]} ({METHOD[rid]})"
         if f["verdicts"]["controlled"]["passed"] and round(f["mia_ci"][0], 2) > 0.50:
-            out.append(f"{lab} passes the release check for controlled access, but the "
-                       f"membership test is slightly better than guessing "
-                       f"({f['mia_auc']:.2f}, where 0.50 is guessing). See section 3.3.")
+            out.append(f"{lab} meets the controlled-access criteria, but membership "
+                       f"inference is above chance (AUC {f['mia_auc']:.2f}; section 3).")
         if not f["verdicts"]["controlled"]["passed"]:
-            out.append(f"{lab} fails the release check ("
+            out.append(f"{lab} does not meet the release-gate criteria ("
                        f"{reason_plain(f['verdicts']['controlled']['reasons'])}) and is "
                        f"not proposed for release.")
     rules = site["files"][MST]["rules"]
     if rules < 200:
-        out.append(f"Only {rules} clinical-logic rules could be derived from this site's "
-                   f"data (other sites: 220 to 511). The clinical-logic check is therefore "
-                   f"less demanding here than elsewhere.")
+        out.append(f"Only {rules} coherence rules could be mined from this site's data "
+                   f"(other sites: 220 to 511), so the coherence criterion is less "
+                   f"demanding here than elsewhere.")
     n = site["files"][MST]["n_train"] + site["files"][MST]["n_holdout"]
     if n < 1500:
-        out.append(f"The cohort is small ({n:,} patients), so every test result has a "
-                   f"wide margin of uncertainty.")
+        out.append(f"The cohort is small ({n:,} patients), so confidence intervals "
+                   f"are wide.")
     return out
 
 
@@ -294,13 +294,13 @@ class Report:
         self.width = 21.0 - 4.4
         st = self.doc.styles
         st["Normal"].font.name = "Calibri"
-        st["Normal"].font.size = Pt(10.5)
-        st["Normal"].paragraph_format.space_after = Pt(6)
-        for name, size in (("Heading 1", 15), ("Heading 2", 12), ("Heading 3", 11)):
+        st["Normal"].font.size = Pt(10)
+        st["Normal"].paragraph_format.space_after = Pt(5)
+        for name, size in (("Heading 1", 12.5), ("Heading 2", 11), ("Heading 3", 10.5)):
             st[name].font.name = "Calibri"
             st[name].font.size = Pt(size)
             st[name].font.color.rgb = RGBColor(0x1F, 0x3A, 0x5F)
-            st[name].paragraph_format.space_before = Pt(12 if name != "Heading 3" else 8)
+            st[name].paragraph_format.space_before = Pt(9 if name != "Heading 3" else 6)
             st[name].paragraph_format.space_after = Pt(4)
             st[name].paragraph_format.keep_with_next = True
         hp = sec.header.paragraphs[0]
@@ -316,7 +316,7 @@ class Report:
         p = self.doc.add_paragraph()
         r = p.add_run(title)
         r.bold = True
-        r.font.size = Pt(20)
+        r.font.size = Pt(17)
         r.font.color.rgb = RGBColor(0x1F, 0x3A, 0x5F)
         p.paragraph_format.space_after = Pt(2)
         p = self.doc.add_paragraph()
@@ -396,8 +396,12 @@ class Report:
         tr_pr = t.rows[0]._tr.get_or_add_trPr()
         hdr = OxmlElement("w:tblHeader")
         tr_pr.append(hdr)
+        for i, w in enumerate(widths):      # the grid is what most renderers honour
+            t.columns[i].width = Cm(w)
         for row in rows:
-            cells = t.add_row().cells
+            new_row = t.add_row()
+            new_row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+            cells = new_row.cells
             for i, val in enumerate(row):
                 status = None
                 if isinstance(val, tuple):
@@ -412,12 +416,47 @@ class Report:
         self.doc.add_paragraph().paragraph_format.space_after = Pt(2)
         return t
 
+    def metric_table(self, header, rows, widths, font=8.5):
+        """Like table(), but a cell given as (name, definition) with a long
+        definition is set as a bold name followed by the definition."""
+        marked = []
+        for row in rows:
+            marked.append([("@@DEF@@".join(c), None)
+                           if isinstance(c, tuple) and c[1] not in STATUS_FILL
+                           and c[1] is not None else c for c in row])
+        t = self.table(header, marked, widths, font=font)
+        for r in t.rows[1:]:
+            for c in r.cells:
+                para = c.paragraphs[0]
+                if "@@DEF@@" in para.text:
+                    name, definition = para.text.split("@@DEF@@", 1)
+                    for run in list(para.runs):
+                        run._r.getparent().remove(run._r)
+                    a = para.add_run(name + ". ")
+                    a.bold = True
+                    a.font.size = Pt(font)
+                    b = para.add_run(definition)
+                    b.font.size = Pt(font)
+        return t
+
     def save(self, path):
+        # Greek letters for the privacy parameters, applied once at the end.
+        def paragraphs(container):
+            for para in container.paragraphs:
+                yield para
+            for table in container.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        yield from paragraphs(cell)
+        for para in paragraphs(self.doc):
+            for run in para.runs:
+                if "epsilon" in run.text or "delta" in run.text:
+                    run.text = run.text.replace("epsilon", "\u03b5").replace("delta", "\u03b4")
         self.doc.save(path)
 
 
 def verdict_cell(v):
-    return ("Passes", "ok") if v["passed"] else ("Does not pass", "fail")
+    return ("Pass", "ok") if v["passed"] else ("Fail", "fail")
 
 
 def status_cell(status, text=None):
@@ -425,88 +464,169 @@ def status_cell(status, text=None):
     return (f"{word}. {text}" if text and word else (text or word), status)
 
 
-# ------------------------------------------------------- shared explanations
+# ------------------------------------------------------- metric definitions
 
-def explain_synthetic(rep, central=False):
-    rep.p("Synthetic data are artificial patient records produced by a computer model. "
-          "The model first studies real patient records to learn their patterns: how "
-          "common each diagnosis is, how laboratory values are spread, which things tend "
-          "to occur together. It then writes new records that follow those patterns. No "
-          "synthetic record is the record of a real person.")
-    rep.p("That does not make synthetic data safe by definition. A model can memorise "
-          "parts of what it studied, and a synthetic record can end up so similar to a "
-          "real patient that it reveals something about that person. This is why the "
-          "files were tested before any decision on sharing them, and why this report "
-          "exists.")
-    rep.p("The data describe adults admitted to hospital for heart failure: age and sex, "
-          "diagnoses, medication, laboratory results, vital signs and what happened in "
-          "the five years after the admission. Direct identifiers such as names, "
-          "addresses and patient numbers were not part of the data given to the model.")
-    where = ("each hospital, inside its own secure environment" if central
-             else "the hospital, inside its secure environment")
-    rep.p(f"The model was trained and the files were produced at {where}. The real "
-          "patients were split at random into two groups:")
-    rep.bullets([
-        ("Training group (75%).", "The model studied only these patients."),
-        ("Comparison group (25%).", "These patients were kept aside and never shown to "
-         "the model. They are the yardstick for the privacy tests. Two different real "
-         "patients can resemble each other by coincidence; the comparison group shows "
-         "how much resemblance is natural, so that we can tell when a synthetic record "
-         "is closer to a real patient than coincidence explains."),
-    ])
-    rep.p("Two synthetic files are considered for release, each made with a different "
-          "method. Some hospitals produced further files to compare methods; those are "
-          "not proposed for release and are not covered here.")
-    rep.bullets([
-        ("File A, method MST.", "The method adds carefully measured random noise while "
-         "it learns, which gives a mathematical privacy guarantee called differential "
-         "privacy (explained in section 3.6). Its numbers are less realistic."),
-        ("File B, method TVAE.", "A neural network. It gives more realistic numbers but "
-         "comes with no mathematical guarantee, so its privacy rests on the tests in "
-         "this report."),
-    ])
-    rep.p("This report covers these structured files only. The synthetic clinical notes "
-          "that accompany them are evaluated separately.")
-
-
-def explain_levels(rep):
-    rep.p("Each file was put through an automatic release check with a fixed set of "
-          "rules. The check gives a verdict for two ways of sharing:")
-    rep.bullets([
-        ("Open publication.", "Anyone can download the file. The rules are strictest."),
-        ("Controlled access.", "Only registered researchers who have signed a data-use "
-         "agreement receive the file. The rule on clinical-logic errors is less strict, "
-         "because a signed agreement adds a safeguard. The rule on closeness to real "
-         "patients is the same for both, and is never relaxed."),
-    ])
-    rep.p("The check looks at four things: the file has the expected format; it "
-          "contains no copy of a real record; its rate of clinical-logic errors is "
-          "within the limit (about 1% of checks for open publication, about 3% for "
-          "controlled access); and no more than 10% of its records are very close to a "
-          "real patient.")
-    rep.p("The check does not look at the attack tests (membership, sensitive facts, "
-          "singling out, linking). Those results are reported separately in section 3 "
-          "and should be read together with the verdict.")
-
-
-GLOSSARY = [
-    ("Synthetic data", "Artificial records produced by a model that has learned the "
-     "patterns of real records."),
-    ("Training group", "The 75% of real patients the model learned from."),
-    ("Comparison group (holdout)", "The 25% of real patients kept aside and never shown "
-     "to the model; used as the yardstick."),
-    ("Membership test (membership inference)", "A test of whether someone could tell "
-     "that a particular person's record was used to train the model."),
-    ("Differential privacy", "A mathematical guarantee that the output would be almost "
-     "the same whether or not any single person's record had been included."),
-    ("Epsilon", "The number that sets the strength of a differential-privacy guarantee. "
-     "Smaller is stronger."),
-    ("Singling out, linking, inference", "The three risks named in the European "
-     "guidance on anonymisation (Article 29 Working Party, Opinion 05/2014)."),
-    ("Release check (gate)", "The automatic check that gives the verdict for open "
-     "publication and for controlled access."),
-    ("MST, TVAE", "The names of the two methods used to produce File A and File B."),
+REFERENCES = [
+    "Article 29 Data Protection Working Party. Opinion 05/2014 on Anonymisation Techniques (WP216). 2014.",
+    "Dwork C, Roth A. The algorithmic foundations of differential privacy. Found Trends Theor Comput Sci. 2014;9:211-407.",
+    "McKenna R, Miklau G, Sheldon D. Winning the NIST contest: a scalable and general approach to differentially private synthetic data. J Priv Confid. 2021;11(3).",
+    "Xu L, Skoularidou M, Cuesta-Infante A, Veeramachaneni K. Modeling tabular data using conditional GAN. NeurIPS. 2019.",
+    "Giomi M, Boenisch F, Wehmeyer C, Tasnadi B. A unified framework for quantifying privacy risk in synthetic data. Proc Priv Enhancing Technol. 2023;(2):312-328.",
+    "Gower JC. A general coefficient of similarity and some of its properties. Biometrics. 1971;27:857-871.",
+    "Platzer M, Reutterer T. Holdout-based empirical assessment of mixed-type synthetic data. Front Big Data. 2021;4:679939.",
+    "Stadler T, Oprisanu B, Troncoso C. Synthetic data: anonymisation groundhog day. USENIX Security Symposium. 2022.",
+    "Lopez-Paz D, Oquab M. Revisiting classifier two-sample tests. ICLR. 2017.",
 ]
+
+# (key, name, definition and why it matters, reference value)
+PRIVACY_METRICS = [
+    ("exact", "Exact matches",
+     "Synthetic records identical to a training record on every column. A match would "
+     "publish a real record.", "0"),
+    ("dcr", "Distance to closest record (DCR)",
+     "Share of synthetic records whose Gower distance [6] to the nearest training record "
+     "is below the 5th percentile of that distance for holdout patients [7]. Detects "
+     "memorised or near-copied patients.", "5% expected; limit 10%"),
+    ("mia", "Membership inference, AUC [95% CI]",
+     "Can an attacker holding a real record tell whether it was in the training set "
+     "(members: training; non-members: holdout) [8]? Stronger of a distance-based and a "
+     "learned attack; bootstrap interval. Membership alone reveals a heart-failure "
+     "admission at this hospital.", "0.50 (chance)"),
+    ("eps", "Empirical privacy loss",
+     "Lower bound on epsilon implied by the attack's true- and false-positive rates "
+     "(Clopper-Pearson bounds): the leakage actually observed.", "0"),
+    ("aia", "Attribute inference advantage",
+     "An attacker who knows age, sex and admission year reads a sensitive attribute off "
+     "the most similar synthetic record. Advantage = accuracy for training patients "
+     "minus accuracy for holdout patients; worst attribute shown.", "0"),
+    ("sing", "Singling-out risk",
+     "Anonymeter estimate [5] of how often a predicate isolates one individual, in "
+     "excess of a holdout control. First criterion of WP29 Opinion 05/2014 [1].", "0"),
+    ("link", "Linkability risk",
+     "Anonymeter estimate [5] of how often two partial records of one individual can be "
+     "linked, in excess of a holdout control. Second WP29 criterion [1]; the third, "
+     "inference, is covered by the two attack rows above.", "0"),
+    ("dp", "Differential privacy (epsilon; delta)",
+     "Formal bound on how much any single patient's record can change the output [2]. "
+     "Smaller epsilon is stronger; epsilon = 15 is a permissive budget.", "none required"),
+]
+
+FIDELITY_METRICS = [
+    ("ks", "Numeric marginals, mean KS",
+     "Two-sample Kolmogorov-Smirnov statistic between training and synthetic values, "
+     "averaged over numeric columns (0 = identical)."),
+    ("tvd", "Categorical marginals, mean TVD",
+     "Total variation distance between training and synthetic category frequencies, "
+     "averaged over categorical columns (0 = identical)."),
+    ("c2st", "Joint distribution, C2ST AUC",
+     "AUC of a classifier trained to separate real from synthetic records [9] "
+     "(0.50 = indistinguishable). Captures everything the marginals miss, including "
+     "relationships between variables."),
+    ("rows", "Clinical coherence, records with a violation",
+     "Implication rules that hold in the training data (for example, a death flag "
+     "implies a time to death) are checked on every record; share of records breaking "
+     "at least one."),
+    ("rate", "Clinical coherence, violations per rule check",
+     "Same rules, counted per applicable check. This is the statistic the release gate "
+     "uses."),
+]
+
+
+def mia_cell(f):
+    lo, hi = f["mia_ci"]
+    text = f"{f['mia_auc']:.3f} [{lo:.3f}, {hi:.3f}]"
+    return (text, "attention") if round(lo, 2) > 0.50 else (text, "ok")
+
+
+def privacy_value(key, f):
+    if key == "exact":
+        return (str(f["exact"]), "ok" if f["exact"] == 0 else "fail")
+    if key == "dcr":
+        return (pct(f["closer"]), closeness_reading(f)[0])
+    if key == "mia":
+        return mia_cell(f)
+    if key == "eps":
+        return f"{f['eps_hat']:.2f}"
+    if key == "aia":
+        w = max(f["aia"], key=lambda a: a["adv"])
+        return f"{100 * w['adv']:+.1f} pp ({SENSITIVE_SHORT.get(w['name'], w['name'])})"
+    if key == "sing":
+        return pct(f["singling"])
+    if key == "link":
+        return pct(f["linkability"])
+    if key == "dp":
+        return f"{f['epsilon']:g}; {f['delta']:.1e}" if f["is_dp"] else "none"
+
+
+SENSITIVE_SHORT = {
+    "cause_of_death_isAllCause_f5a_w5a_first": "5-year death",
+    "ckd_severity_from_calculated_egfr": "CKD severity",
+    "nyha_nyha_pET": "NYHA class", "nyha_nyha": "NYHA class",
+}
+
+
+def fidelity_value(key, f):
+    if key == "ks":
+        return f"{f['ks']:.3f}"
+    if key == "tvd":
+        return f"{f['tvd']:.3f}"
+    if key == "c2st":
+        return f"{f['c2st']:.3f}"
+    if key == "rows":
+        return pct(f["viol_rows"])
+    if key == "rate":
+        v = f["verdicts"]
+        status = ("ok" if f["check_rate"] <= v["release"]["coherence_limit"] else
+                  "attention" if f["check_rate"] <= v["controlled"]["coherence_limit"] else "fail")
+        return (pct(f["check_rate"], 2), status)
+
+
+def fidelity_reference(key, f):
+    v = f["verdicts"]
+    return {"ks": f"{f['floor_ks']:.3f}", "tvd": f"{f['floor_tvd']:.3f}",
+            "c2st": f"{f['floor_c2st']:.3f}", "rows": pct(f["viol_rows_real"]),
+            "rate": f"{pct(f['check_rate_real'], 3)}; limits "
+                    f"{pct(v['release']['coherence_limit'], 2)} / "
+                    f"{pct(v['controlled']['coherence_limit'], 2)}"}[key]
+
+
+LEGEND = ("Shading marks results that have a defined criterion. Green: criterion met. "
+          "Amber: membership interval lies above 0.50, or coherence within the "
+          "controlled-access limit only. Red: release-gate criterion not met.")
+
+GATE_TEXT = ("The release gate is an automatic check with fixed criteria: expected "
+             "schema and format; no exact match with a training record; violations per "
+             "rule check at most max(10 x holdout rate, holdout rate + 1 percentage "
+             "point) for open release, and + 3 points for controlled access (release "
+             "to registered researchers under a data-use agreement); and at most 10% of "
+             "records below the holdout DCR threshold under either policy. The gate "
+             "does not use the attack results.")
+
+
+def methods_text(A, central=False):
+    where = ("inside each hospital's secure environment" if central
+             else "inside the hospital's secure environment")
+    return ("The cohort is adults hospitalised for heart failure, extracted from the "
+            "electronic health record under the project's common data model, without "
+            "direct identifiers (demographics, diagnoses, medication, laboratory values, "
+            "vital signs and five-year outcomes). A seeded random split assigns 75% of "
+            "patients to a training set and 25% to a holdout set that no generator "
+            f"sees. Two generators were fitted on the training set {where}, each "
+            "producing as many synthetic records as there are training patients. "
+            "File A uses MST [3], a marginal-based method that satisfies "
+            f"(epsilon, delta)-differential privacy [2] with epsilon = {A['epsilon']:g}; "
+            "its numeric bounds were fixed in advance from a public domain declaration. "
+            "File B uses TVAE [4], a variational autoencoder with no formal guarantee. "
+            "Every metric is calibrated on the holdout: the same statistic computed "
+            "between training and holdout patients gives the value expected for real, "
+            "unseen patients, and is the reference against which each file is read.")
+
+
+def add_references(rep):
+    rep.h1("References")
+    for i, r in enumerate(REFERENCES, 1):
+        para = rep.p(f"[{i}] {r}", size=8.5)
+        para.paragraph_format.space_after = Pt(1)
 
 
 # ------------------------------------------------------------- site report
@@ -516,361 +636,149 @@ def build_site_report(site, today, out_dir):
     files = [A, B]
     n_total = A["n_train"] + A["n_holdout"]
     rep = Report("Synthetic heart-failure data",
-                 "Privacy and quality report for the Data Protection Officer",
+                 "Privacy and quality evaluation for the Data Protection Officer",
                  site["name"])
-    rep.p(f"Draft of {today}. Based on the evaluation reports produced at the site and "
-          f"the release check of {nice_date(A['gate_date'])}.", italic=True, size=9.5)
+    rep.p(f"Draft of {today}. Source: evaluation reports produced at the site; release "
+          f"gate of {nice_date(A['gate_date'])}.", italic=True, size=9)
 
     notes = SENDER_NOTES.get(site["key"])
     if notes:
         rep.box("Note for the sender. Resolve and remove this box before sending.", notes)
 
-    # 1 ------------------------------------------------------------ summary
-    rep.h1("1. Summary")
+    # 1 ------------------------------------------------------------------
+    rep.h1("1. Summary and decision requested")
     proposed = [f for f in files if f["verdicts"]["controlled"]["passed"]]
     if proposed:
         names = " and ".join(f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})" for f in proposed)
-        rep.p(f"You are asked to decide whether {names} may be shared with registered "
-              f"researchers who sign a data-use agreement (controlled access). Open "
-              f"publication is not requested.", bold_lead="What you are asked to decide.")
+        ask = (f"The DPO is asked to decide whether {names} may be released under "
+               f"controlled access (registered researchers, data-use agreement). Open "
+               f"release is not requested.")
     else:
-        rep.p("No decision is requested yet. Neither file passes the release check at "
-              "present, so neither is proposed for release.",
-              bold_lead="What you are asked to decide.")
-    rep.p("The main facts are these.")
-    facts = [
-        f"The records of {n_total:,} real patients were used, inside the hospital. The "
-        f"model learned from {A['n_train']:,} of them; {A['n_holdout']:,} were kept aside "
-        f"as the comparison group.",
-        f"Two synthetic files are considered here, each with {A['rows']:,} artificial "
-        f"records.",
-    ]
-    if all(f["exact"] == 0 for f in files):
-        facts.append("Neither file contains a copy of a real patient's record.")
-    for f in files:
-        v = f["verdicts"]
-        lab = f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})"
-        if v["release"]["passed"]:
-            facts.append(f"{lab} passes the release check for both open publication and "
-                         f"controlled access. The project nevertheless proposes "
-                         f"controlled access at every hospital.")
-        elif v["controlled"]["passed"]:
-            facts.append(f"{lab} passes the release check for controlled access. It does "
-                         f"not pass for open publication "
-                         f"({reason_plain(v['release']['reasons'])}).")
-        else:
-            facts.append(f"{lab} does not pass the release check for either way of "
-                         f"sharing ({reason_plain(v['controlled']['reasons'])}).")
-    rep.bullets(facts)
-    att = [a for a in attention_points(site) if "fails the release check" not in a]
-    if att:
-        rep.p("Points that need your attention:")
-        rep.bullets(att)
+        ask = ("No decision is requested yet: neither file meets the release-gate "
+               "criteria.")
+    rep.p(f"Two synthetic files of {A['rows']:,} records each were generated from "
+          f"{n_total:,} patients ({A['n_train']:,} training, {A['n_holdout']:,} holdout) "
+          f"and evaluated for privacy, fidelity and clinical coherence. {ask}")
     rep.table(
-        ["File", "Method", "Mathematical privacy guarantee", "Open publication",
-         "Controlled access", "Proposal"],
-        [[f"{FILE_LABEL[f['run_id']]}", METHOD[f["run_id"]],
-          "Yes" if f["is_dp"] else "No",
+        ["File", "Generator", "Formal privacy guarantee", "Open release", "Controlled access",
+         "Proposal"],
+        [[FILE_LABEL[f["run_id"]], METHOD[f["run_id"]],
+          f"(epsilon, delta)-DP, epsilon = {f['epsilon']:g}" if f["is_dp"] else "none",
           verdict_cell(f["verdicts"]["release"]), verdict_cell(f["verdicts"]["controlled"]),
           proposal(site, f)] for f in files],
-        [1.3, 1.4, 2.6, 2.4, 2.4, 3.4])
-    rep.p("This report gives evidence. Whether a file counts as anonymous under data "
-          "protection law is a legal judgement, and it is yours to make.", italic=True)
+        [1.2, 1.5, 3.2, 2.2, 2.4, 3.0], font=9)
+    att = attention_points(site)
+    if att:
+        rep.p("Points for the DPO's attention:")
+        rep.bullets(att)
 
-    # 2 ------------------------------------------------------------ what is it
-    rep.h1("2. What synthetic data is, and how these files were made")
-    explain_synthetic(rep)
+    # 2 ------------------------------------------------------------------
+    rep.h1("2. Data and methods")
+    rep.p(methods_text(A))
 
-    # 3 ------------------------------------------------------------ privacy
-    rep.h1("3. Privacy checks")
-    rep.p("Each check below starts with the question it answers, why the question "
-          "matters, and what a good result looks like. The result for this site follows.")
-
-    rep.h2("3.1 Copies of real records")
-    rep.qa("Is any synthetic record an exact copy of a real patient's record?",
-           "A copy would be a real patient's data published under another name.",
-           "No copies at all.")
-    rep.table(["File", "Copies found", "Reading"],
-              [[f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})", str(f["exact"]),
-                status_cell("ok" if f["exact"] == 0 else "fail",
-                            "No synthetic record equals a real one." if f["exact"] == 0
-                            else "Copies of real records are present.")] for f in files],
-              [3, 2.2, 8.3])
-
-    rep.h2("3.2 Records very close to a real patient")
-    rep.qa("Are synthetic records suspiciously similar to real patients, even if they "
-           "are not exact copies?",
-           "A record that matches a real patient on almost everything could reveal that "
-           "patient's details, or show that the model memorised the patient.",
-           "Real patients also resemble each other by coincidence. By construction, 5% "
-           "of the comparison group are 'very close' to someone in the training group. "
-           "A synthetic file should stay near that natural 5%. The release check allows "
-           "at most 10%.")
+    # 3 ------------------------------------------------------------------
+    rep.h1("3. Privacy results")
     rows = []
-    for f in files:
-        status, text = closeness_reading(f)
-        rows.append([f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})",
-                     pct(f["closer"]), status_cell(status, text)])
-    rep.table(["File", "Share of records very close to a real patient", "Reading"],
-              rows, [3, 3.6, 6.9])
+    for key, name, definition, ref in PRIVACY_METRICS:
+        rows.append([(name, definition), ref, privacy_value(key, A), privacy_value(key, B)])
+    rep.metric_table(["Metric and definition", "Reference", "File A (MST)", "File B (TVAE)"],
+                     rows, [8.0, 2.2, 2.6, 2.6])
+    rep.p(LEGEND, italic=True, size=8.5)
 
-    rep.h2("3.3 Can someone tell whether a person was in the data?")
-    rep.qa("If someone holds a person's real record, can they work out from the "
-           "synthetic file that this person's record was used to train the model?",
-           "For this cohort, being in the data means having been admitted to this "
-           "hospital for heart failure. Learning that about a person is itself a "
-           "disclosure of health information.",
-           "We ran two such attacks, using patients from the training group and from "
-           "the comparison group, and report the stronger one. The score runs from 0.50 "
-           "(pure guessing, like tossing a coin) to 1.00 (always right). A good result "
-           "is a score that cannot be told apart from 0.50. Because the test uses a "
-           "limited number of patients, each score comes with a range in which the true "
-           "value probably lies.")
+    # 4 ------------------------------------------------------------------
+    rep.h1("4. Fidelity and clinical coherence")
     rows = []
-    for f in files:
-        rng, status, text = membership_reading(f)
-        rows.append([f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})", rng,
-                     status_cell(status, text)])
-    rep.table(["File", "Score of the stronger attack", "Reading"], rows, [3, 3.6, 6.9])
+    for key, name, definition in FIDELITY_METRICS:
+        if key == "rows":
+            definition = definition.replace("Implication rules", f"{A['rules']} implication rules")
+        rows.append([(name, definition), fidelity_reference(key, A), fidelity_value(key, A),
+                     fidelity_value(key, B)])
+    rep.metric_table(["Metric and definition", "Real vs real (holdout)", "File A (MST)",
+                      "File B (TVAE)"], rows, [8.0, 2.6, 2.4, 2.4])
 
-    rep.h2("3.4 Can someone learn a sensitive fact about a person?")
-    names = []
-    for a in A["aia"]:
-        plain = SENSITIVE_PLAIN.get(a["name"], a["name"])
-        if plain not in names:
-            names.append(plain)
-    rep.qa("If someone knows a person's age, sex and year of admission, can they use "
-           "the synthetic file to guess a sensitive fact about that person?",
-           "Any good dataset teaches general medical facts (older patients die more "
-           "often). That is not a privacy problem. The problem would be if the guess "
-           "worked better for people whose records trained the model than for people "
-           "whose records did not: that would mean the file leaks something specific to "
-           "them.",
-           "The guess is about as accurate for the training group as for the comparison "
-           "group. We report the largest difference found, in percentage points. A "
-           "difference near zero is good. Facts tested here: " + ", ".join(names) + ".")
-    rows = []
-    for f in files:
-        worst = max(f["aia"], key=lambda a: a["adv"])
-        adv = 100 * worst["adv"]
-        plain = SENSITIVE_PLAIN.get(worst["name"], worst["name"])
-        txt = (f"Largest difference: {adv:+.1f} points ({plain}; guess right for "
-               f"{pct(worst['members'], 0)} of the training group and "
-               f"{pct(worst['nonmembers'], 0)} of the comparison group).")
-        rows.append([f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})", f"{adv:+.1f} points",
-                     status_cell("ok" if adv <= 5 else "attention", txt)])
-    rep.table(["File", "Largest advantage", "Reading"], rows, [3, 2.4, 8.1])
-    rep.p("There is no official limit for this figure. We mark it for attention above "
-          "5 points.", italic=True, size=9.5)
-
-    rep.h2("3.5 Singling out and linking")
-    rep.qa("Can someone isolate one individual in the data (singling out), or connect "
-           "two separate pieces of information about the same person (linking)?",
-           "These are two of the three risks that European guidance on anonymisation "
-           "asks to be assessed (Article 29 Working Party, Opinion 05/2014). The third, "
-           "inference, is covered by sections 3.3 and 3.4.",
-           "We used a published tool built for this purpose (Anonymeter). It reports "
-           "how often such an attack succeeds beyond what guessing would achieve. Lower "
-           "is better; 0% means no success beyond guessing.")
-    rep.table(["File", "Singling out", "Linking"],
-              [[f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})", pct(f["singling"]),
-                pct(f["linkability"])] for f in files], [3, 3, 3])
-    worst_anon = max(max(f["singling"] or 0, f["linkability"] or 0) for f in files)
-    rep.p(f"There is no official limit for these figures. The highest value at this "
-          f"site is {pct(worst_anon)}.", italic=True, size=9.5)
-
-    rep.h2("3.6 The mathematical guarantee (File A only)")
-    rep.p("File A was produced with differential privacy. In plain terms, the method "
-          "guarantees that the file would have come out almost the same whether or not "
-          "any single patient's record had been included. No attacker, whatever they "
-          "know, can therefore learn much about one person from it.")
-    rep.p(f"How strong the guarantee is depends on a number called epsilon: the smaller, "
-          f"the stronger. File A uses epsilon = {A['epsilon']:g}. This is a permissive "
-          f"setting. It should be read as one safeguard among several, next to the tests "
-          f"above, and not as proof of anonymity on its own.")
-    rep.p("Two technical conditions apply and are disclosed with the file. The allowed "
-          "range of each numeric value was fixed in advance from public medical "
-          "knowledge, so that the ranges themselves reveal nothing about the patients; "
-          "that list of ranges must be confirmed as reviewed (see section 7). The list "
-          "of categories each column can take was read from the data without added "
-          "noise, which is standard practice.")
-    rep.p("File B has no such guarantee.")
-
-    # 4 ------------------------------------------------------------ quality
-    rep.h1("4. Quality checks")
-    rep.p("Quality matters for data protection in two ways. A file that is shared "
-          "should be fit for the research it is shared for. And researchers must know "
-          "its limits, so that they do not treat it as real data.")
-
-    rep.h2("4.1 Do the values look like the real ones?")
-    rep.qa("Are ages, laboratory values, diagnoses and so on spread in the synthetic "
-           "file as they are among real patients?",
-           "A file whose values are far from reality is of little use for research.",
-           "We measure a difference score from 0 (identical) to 1 (completely "
-           "different), once for numeric values and once for categories. Two groups of "
-           "real patients also differ a little by chance; that natural difference is "
-           "the best any synthetic file can honestly reach.")
-    rep.table(["", "Numeric values", "Categories"],
-              [["Natural difference between two groups of real patients",
-                f"{A['floor_ks']:.3f}", f"{A['floor_tvd']:.3f}"]] +
-              [[f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})", f"{f['ks']:.3f}",
-                f"{f['tvd']:.3f}"] for f in files], [7, 3, 3])
-    rep.p("File A reproduces categories (diagnoses, medication) about as well as real "
-          "data would, but its numeric values are far from the real ones. File B is "
-          "closer on numeric values and less close on categories.")
-
-    rep.h2("4.2 Do the records make clinical sense?")
-    rep.qa("Does each synthetic record hang together clinically? For example, a "
-           "patient recorded as having died should have a date of death.",
-           "Records that contradict themselves mislead researchers, and they show that "
-           "the file is not a faithful copy of reality.",
-           f"We derived {A['rules']} rules of this kind from the real data and counted "
-           f"how many records break at least one. Real patients almost never do.")
-    rep.table(["", "Records breaking at least one rule"],
-              [["Real patients (comparison group)", pct(A["viol_rows_real"])]] +
-              [[f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})", pct(f["viol_rows"])]
-               for f in files], [7, 6])
-    rep.p("Synthetic records break these rules far more often than real ones. Across "
-          "the project this is the most common reason a file does not pass for open "
-          "publication, and researchers must be told about it.")
-
-    rep.h2("4.3 Can a computer tell synthetic from real?")
-    rep.p("Yes. A program trained to separate real from synthetic records succeeds "
-          f"almost every time for both files (scores {A['c2st']:.2f} and "
-          f"{B['c2st']:.2f}, where 0.50 would mean it cannot tell and 1.00 that it "
-          f"always can). The files are therefore suitable for developing and testing "
-          f"methods, for teaching and for exploring the data. They are not a substitute "
-          f"for real data when exact medical conclusions are needed.")
-
-    # 5 ------------------------------------------------------------ gate
-    rep.h1("5. The release check and its verdict")
-    explain_levels(rep)
+    # 5 ------------------------------------------------------------------
+    rep.h1("5. Release gate")
+    rep.p(GATE_TEXT)
     rows = []
     for f in files:
         v = f["verdicts"]
-        why = []
-        if not v["release"]["passed"]:
-            why.append("Open publication: " + reason_plain(v["release"]["reasons"]) + ".")
-        if not v["controlled"]["passed"]:
-            why.append("Controlled access: " + reason_plain(v["controlled"]["reasons"]) + ".")
+        why = ("; ".join(v["controlled"]["reasons"]) if not v["controlled"]["passed"]
+               else "; ".join(v["release"]["reasons"]) if not v["release"]["passed"] else "none")
         rows.append([f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})",
-                     verdict_cell(v["release"]), verdict_cell(v["controlled"]),
-                     " ".join(why) or "Passes every rule."])
-    rep.table(["File", "Open publication", "Controlled access", "Reason"], rows,
-              [3, 2.6, 2.6, 5.3])
-    rep.table(["", "Clinical-logic errors (share of checks)", "Limit, open publication",
-               "Limit, controlled access", "Records very close to a real patient", "Limit"],
-              [[f"{FILE_LABEL[f['run_id']]}", pct(f["check_rate"], 2),
-                pct(f["verdicts"]["release"]["coherence_limit"], 2),
-                pct(f["verdicts"]["controlled"]["coherence_limit"], 2),
-                pct(f["closer"]), pct(f["verdicts"]["controlled"]["distance_limit"], 0)]
-               for f in files], [1.4, 2.8, 2.3, 2.3, 2.9, 1.3])
-    rep.p(f"For comparison, real patients in the comparison group show clinical-logic "
-          f"errors in {pct(A['check_rate_real'], 3)} of checks.", italic=True, size=9.5)
+                     verdict_cell(v["release"]), verdict_cell(v["controlled"]), why])
+    rep.table(["File", "Open release", "Controlled access", "Failed criterion"], rows,
+              [3, 2.6, 2.6, 5.2], font=9)
+    extra = []
     if site["gate_offsite"]:
-        rep.p("At this site the release check was run by the central project team on "
-              "files sent by the site, and not inside the hospital.", italic=True, size=9.5)
+        extra.append("The gate was run by the central project team on files sent by the "
+                     "site, not inside the hospital.")
     if site["decoded_before_gate"]:
-        rep.p("Before the check, two columns that held a placeholder value in every "
-              "record (heart-failure severity class, never recorded at this site) were "
-              "converted to 'missing'. Nothing else in the files was changed.",
-              italic=True, size=9.5)
+        extra.append("Before gating, two NYHA columns holding the code for 'not assessed' "
+                     "in every record were decoded to missing; no other value changed.")
+    if extra:
+        rep.p(" ".join(extra), italic=True, size=9)
 
-    # 6 ------------------------------------------------------------ limits
-    rep.h1("6. What this report cannot tell you")
+    # 6 ------------------------------------------------------------------
+    rep.h1("6. Interpretation and limitations")
+    interp = []
+    if all(f["exact"] == 0 for f in files):
+        interp.append("No synthetic record reproduces a training record.")
+    for f in files:
+        lab = f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]})"
+        lo, hi = f["mia_ci"]
+        if round(lo, 2) > 0.50:
+            interp.append(f"{lab}: membership inference is above chance "
+                          f"(AUC {f['mia_auc']:.2f}, interval {lo:.2f} to {hi:.2f}). "
+                          f"The effect is small but statistically distinguishable from "
+                          f"0.50, and it is not part of the gate.")
+        if f["closer"] > f["verdicts"]["controlled"]["distance_limit"]:
+            interp.append(f"{lab}: {pct(f['closer'])} of records lie below the holdout "
+                          f"DCR threshold, more than twice the 5% expected for unseen "
+                          f"patients. The file is not proposed for release.")
+    interp.append(f"File A reproduces categorical marginals close to the real-versus-real "
+                  f"reference (TVD {A['tvd']:.3f} against {A['floor_tvd']:.3f}) but not "
+                  f"numeric ones (KS {A['ks']:.3f} against {A['floor_ks']:.3f}); File B "
+                  f"is closer on numeric marginals (KS {B['ks']:.3f}). Both are "
+                  f"distinguishable from real data (C2ST {A['c2st']:.2f} and "
+                  f"{B['c2st']:.2f}) and violate clinical rules far more often than real "
+                  f"patients, so they suit method development and teaching and do not "
+                  f"replace real data for inference.")
+    rep.bullets(interp)
     limits = [
-        "The tests show what the attacks we ran could achieve. They cannot rule out "
-        "that a different attack, or an attacker with more background information, "
-        "would do better.",
-        "Each file is a single run of its method. Another run would give slightly "
-        "different numbers.",
-        "The release check covers format, copies, clinical logic and closeness. It "
-        "does not cover the attack tests of sections 3.3 to 3.5.",
-        "The tests were run by the project team with the project's own software. They "
-        "have not been repeated by an independent party.",
+        "Attack results are lower bounds on risk: they show what these attacks achieve, "
+        "not what any attack could [8].",
+        "Each file is one run (seed 0); no between-seed variance is available here.",
+        "The gate covers format, exact matches, coherence and DCR. The attack results "
+        "must be read alongside it.",
+        "The evaluation was run by the project with its own software and has not been "
+        "independently replicated.",
     ]
-    limits += [a for a in attention_points(site) if a.startswith(("Only", "The cohort"))]
+    limits += [a for a in att if a.startswith(("Only", "The cohort"))]
     if not A["endpoints"]:
-        limits.append("How well the files reproduce survival over time was not "
-                      "evaluated at this site.")
+        limits.append("Survival fidelity was not evaluated at this site.")
     rep.bullets(limits)
 
-    # 7 ------------------------------------------------------------ open points
-    rep.h1("7. Open points for this site")
+    # 7 ------------------------------------------------------------------
+    rep.h1("7. Open points and decision")
     opens = [
-        "Confirm that the list of allowed value ranges used for File A was reviewed at "
-        "this site before the model was trained, and attach it. The mathematical "
+        "Confirm that the public domain declaration (numeric bounds) used for File A was "
+        "reviewed at this site before fitting, and attach it; the differential-privacy "
         "guarantee depends on it.",
-        "The conditions of controlled access are still to be fixed by the project: who "
-        "may apply, which agreement they sign, where the files are stored and for how "
-        "long.",
+        "The conditions of controlled access remain to be fixed by the project: "
+        "eligible applicants, data-use agreement, hosting and retention.",
+        "This report covers the structured files. The linked synthetic clinical notes "
+        "are evaluated separately.",
     ]
-    for f in files:
-        if not f["verdicts"]["controlled"]["passed"]:
-            opens.append(f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]}) is not "
-                         f"proposed for release and stays inside the hospital.")
     rep.bullets(opens)
-
-    # 8 ------------------------------------------------------------ decision
-    rep.h1("8. Decision requested")
     if proposed:
-        rep.p("Please indicate, for each file proposed:")
-        rep.table(["File", "Approved for controlled access", "Not approved", "Conditions or comments"],
-                  [[f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]}), "
-                    f"{f['rows']:,} records", "", "", ""] for f in proposed],
-                  [4, 3, 2.2, 4.3])
-    else:
-        rep.p("None at present. This report will be updated when a file passes the "
-              "release check.")
+        rep.table(["File", "Approved for controlled access", "Not approved",
+                   "Conditions or comments"],
+                  [[f"{FILE_LABEL[f['run_id']]} ({METHOD[f['run_id']]}), {f['rows']:,} records",
+                    "", "", ""] for f in proposed], [4, 3.2, 2.2, 4.0], font=9)
+    rep.p("The figures above are evidence. Whether a file is anonymous in the sense of "
+          "data protection law is a legal assessment for the DPO.", italic=True, size=9)
 
-    # Annex --------------------------------------------------------------
-    rep.h1("Annex A. Figures for specialists")
-    rep.p("The same results under their technical names, as they appear in the "
-          "evaluation reports.", size=9.5)
-
-    def row(name, fa, fb, ref="", fmt=str):
-        return [name, fmt(fa), fmt(fb), ref]
-    f3 = lambda x: "n/a" if x is None else f"{x:.3f}"
-    ci = lambda f: f"{f['mia_auc']:.3f} [{f['mia_ci'][0]:.3f}, {f['mia_ci'][1]:.3f}]"
-    rep.table(
-        ["Measure", "File A (MST)", "File B (TVAE)", "Reference"],
-        [
-            ["File name", A["file"], B["file"], ""],
-            ["Training / comparison patients", f"{A['n_train']:,} / {A['n_holdout']:,}",
-             f"{B['n_train']:,} / {B['n_holdout']:,}", ""],
-            ["Synthetic records; modelled columns", f"{A['rows']:,}; {A['columns']}",
-             f"{B['rows']:,}; {B['columns']}", ""],
-            ["Differential privacy (epsilon; delta)",
-             f"{A['epsilon']:g}; {A['delta']:.2e}" if A["is_dp"] else "none", "none", ""],
-            ["Exact matches with training rows", A["exact"], B["exact"], "0"],
-            ["Share closer than holdout 5th percentile", pct(A["closer"]), pct(B["closer"]),
-             "5% natural; limit 10%"],
-            ["Membership inference, worst attack AUC [95% CI]", ci(A), ci(B), "0.5 = chance"],
-            ["  distance attack AUC / learned attack AUC",
-             f"{A['mia_dist']:.3f} / {A['mia_learned']:.3f}",
-             f"{B['mia_dist']:.3f} / {B['mia_learned']:.3f}", ""],
-            ["Empirical epsilon, lower bound", f3(A["eps_hat"]), f3(B["eps_hat"]), ""],
-            ["Attribute inference, worst membership advantage",
-             f"{max(a['adv'] for a in A['aia']):+.3f}", f"{max(a['adv'] for a in B['aia']):+.3f}", "0"],
-            ["Singling-out risk (Anonymeter)", f3(A["singling"]), f3(B["singling"]), ""],
-            ["Linkability risk (Anonymeter)", f3(A["linkability"]), f3(B["linkability"]), ""],
-            ["KS mean, numeric columns", f3(A["ks"]), f3(B["ks"]), f"floor {A['floor_ks']:.3f}"],
-            ["TVD mean, categorical columns", f3(A["tvd"]), f3(B["tvd"]), f"floor {A['floor_tvd']:.3f}"],
-            ["C2ST AUC", f3(A["c2st"]), f3(B["c2st"]), f"floor {A['floor_c2st']:.3f}"],
-            ["Rows with any rule violation", pct(A["viol_rows"]), pct(B["viol_rows"]),
-             f"holdout {pct(A['viol_rows_real'])}; {A['rules']} rules"],
-            ["Violation rate per rule check (gate)", pct(A["check_rate"], 2), pct(B["check_rate"], 2),
-             f"holdout {pct(A['check_rate_real'], 3)}"],
-            ["Gate verdict, release / controlled",
-             " / ".join("PASS" if A["verdicts"][p]["passed"] else "FAIL" for p in ("release", "controlled")),
-             " / ".join("PASS" if B["verdicts"][p]["passed"] else "FAIL" for p in ("release", "controlled")),
-             f"gated {A['gate_date']}"],
-        ],
-        [5.4, 3.3, 3.3, 3.2], font=8.5)
-
-    rep.h1("Annex B. Words used in this report")
-    rep.table(["Term", "Meaning"], [[t, m] for t, m in GLOSSARY], [4, 9.2], font=9)
-
+    add_references(rep)
     path = os.path.join(out_dir, f"DPO_report_{site['short']}.docx")
     rep.save(path)
     return path
@@ -880,14 +788,13 @@ def build_site_report(site, today, out_dir):
 
 def build_central_report(sites, today, out_dir):
     rep = Report("Synthetic heart-failure data",
-                 "Privacy and quality report for Data Protection Officers",
+                 "Privacy and quality evaluation for Data Protection Officers",
                  "Central overview of all participating hospitals")
-    rep.p(f"Draft of {today}. One report with the same structure exists for each "
-          f"hospital; this overview puts their results side by side.", italic=True, size=9.5)
+    rep.p(f"Draft of {today}. A report with the same structure exists for each hospital; "
+          f"this overview sets their results side by side.", italic=True, size=9)
     rep.box("Note for the sender. Resolve and remove this box before sending.",
             ["The reports for Amsterdam, Brno, London, Rome and Stockholm each carry a "
-             "note for the sender on a point that must be settled first. Check those "
-             "notes before this overview is sent."])
+             "note for the sender on a point that must be settled first."])
 
     n_sites = len(sites)
     total_patients = sum(s["files"][MST]["n_train"] + s["files"][MST]["n_holdout"] for s in sites)
@@ -896,30 +803,20 @@ def build_central_report(sites, today, out_dir):
     all_files = [(s, f) for s in sites for f in s["files"].values()]
     n_open = sum(f["verdicts"]["release"]["passed"] for _, f in all_files)
     n_ctl = sum(f["verdicts"]["controlled"]["passed"] for _, f in all_files)
+    A0 = sites[0]["files"][MST]
 
     rep.h1("1. Summary")
-    rep.p("The project proposes to share synthetic files under controlled access: only "
-          "with registered researchers who sign a data-use agreement. The target is at "
-          "least one file per hospital that passes the release check for controlled "
-          "access. Open publication is not proposed. The decision for each hospital's "
-          "files rests with that hospital.", bold_lead="What is proposed.")
-    rep.bullets([
-        f"{NUMBER_WORD.get(n_sites, n_sites)} hospitals have produced synthetic files, from the records of "
-        f"{total_patients:,} real patients in total. An eighth hospital (Barcelona) has "
-        f"not started.",
-        f"Two files per hospital are considered for release, {len(all_files)} in all. "
-        f"None of them contains a copy of a real patient's record."
-        if all(f["exact"] == 0 for _, f in all_files) else
-        "At least one file contains a copy of a real record; see section 3.",
-        f"{n_ctl} of the {len(all_files)} files pass the release check for controlled "
-        f"access; {n_open} of them would also pass for open publication.",
-        f"The target is reached at {len(reached)} of {n_sites} hospitals. "
-        + (f"It is not yet reached at {', '.join(s['short'] for s in not_reached)}."
-           if not_reached else ""),
-        "At some hospitals the membership test for File B is slightly better than "
-        "guessing. The release check does not take this into account, so it is pointed "
-        "out in section 3 and in the hospital reports.",
-    ])
+    rep.p(f"{NUMBER_WORD.get(n_sites, n_sites)} hospitals generated synthetic heart-failure "
+          f"data from {total_patients:,} patients in total; an eighth (Barcelona) has not "
+          f"started. Two files per hospital are considered for release ({len(all_files)} "
+          f"in all). The project proposes controlled access (registered researchers, "
+          f"data-use agreement) for every file that meets the corresponding release-gate "
+          f"criteria, with a target of at least one file per hospital; open release is "
+          f"not proposed. {n_ctl} of {len(all_files)} files meet the controlled-access "
+          f"criteria and {n_open} of them also the open-release criteria. The target is "
+          f"met at {len(reached)} of {n_sites} hospitals"
+          + (f" (not yet at {', '.join(s['short'] for s in not_reached)})." if not_reached else ".")
+          + " The decision for each hospital's files rests with that hospital.")
     rows = []
     for s in sites:
         for rid in (MST, TVAE):
@@ -927,175 +824,126 @@ def build_central_report(sites, today, out_dir):
             rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid]} ({METHOD[rid]})",
                          verdict_cell(f["verdicts"]["release"]),
                          verdict_cell(f["verdicts"]["controlled"]), proposal(s, f)])
-    rep.table(["Hospital", "File", "Open publication", "Controlled access", "Proposal"],
-              rows, [2.4, 2.6, 2.6, 2.6, 4.2])
-    rep.p("This report gives evidence. Whether a file counts as anonymous under data "
-          "protection law is a legal judgement for each hospital's Data Protection "
-          "Officer.", italic=True)
+    rep.table(["Hospital", "File", "Open release", "Controlled access", "Proposal"],
+              rows, [2.4, 2.6, 2.6, 2.6, 4.2], font=8.5)
 
-    rep.h1("2. What synthetic data is, and how these files were made")
-    explain_synthetic(rep, central=True)
-    rep.table(["Hospital", "Real patients", "Training group", "Comparison group",
-               "Records per synthetic file", "Clinical-logic rules"],
+    rep.h1("2. Data and methods")
+    rep.p(methods_text(A0, central=True))
+    rep.table(["Hospital", "Patients", "Training", "Holdout", "Records per file",
+               "Modelled columns", "Coherence rules"],
               [[s["short"], f"{s['files'][MST]['n_train'] + s['files'][MST]['n_holdout']:,}",
                 f"{s['files'][MST]['n_train']:,}", f"{s['files'][MST]['n_holdout']:,}",
-                f"{s['files'][MST]['rows']:,}", s["files"][MST]["rules"]] for s in sites],
-              [2.6, 2.2, 2.2, 2.4, 2.6, 2.2])
+                f"{s['files'][MST]['rows']:,}", s["files"][MST]["columns"],
+                s["files"][MST]["rules"]] for s in sites],
+              [2.6, 1.8, 1.8, 1.8, 2.2, 2.2, 2.2], font=8.5)
 
-    rep.h1("3. Privacy checks")
-    rep.p("Five questions were asked of every file. Each hospital report explains them "
-          "in full; in short:")
-    rep.bullets([
-        ("Copies.", "Is any synthetic record an exact copy of a real record? There "
-         "should be none."),
-        ("Very close records.", "How many synthetic records are suspiciously similar "
-         "to a real patient? By coincidence, 5% of real patients are that close to "
-         "another patient. The release check allows at most 10%."),
-        ("Membership.", "Can someone tell that a particular person's record was used? "
-         "The score runs from 0.50 (pure guessing) to 1.00 (always right). The range in "
-         "brackets is where the true value probably lies."),
-        ("Sensitive facts.", "Can a sensitive fact about a person be guessed better if "
-         "that person's record was used? The figure is the largest difference found, in "
-         "percentage points; near zero is good."),
-        ("Singling out and linking.", "Can an individual be isolated, or two pieces of "
-         "information about the same person connected? The figure is how often such an "
-         "attack succeeds beyond guessing; 0% is best."),
-    ])
+    rep.h1("3. Metrics")
+    rows = [[(name, definition), ref] for _, name, definition, ref in PRIVACY_METRICS]
+    rows += [[(name, definition), "train vs holdout"] for _, name, definition in FIDELITY_METRICS]
+    rep.metric_table(["Metric and definition", "Reference value"], rows, [12.4, 3.0])
+
+    rep.h1("4. Privacy results")
     rows = []
     for s in sites:
         for rid in (MST, TVAE):
             f = s["files"][rid]
-            status, _ = closeness_reading(f)
-            rng, mstatus, _ = membership_reading(f)
-            worst = max(a["adv"] for a in f["aia"])
             rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})",
-                         (str(f["exact"]), "ok" if f["exact"] == 0 else "fail"),
-                         (pct(f["closer"]), status),
-                         (rng, mstatus), f"{100 * worst:+.1f}",
+                         privacy_value("exact", f), privacy_value("dcr", f), mia_cell(f),
+                         f"{100 * max(a['adv'] for a in f['aia']):+.1f}",
                          pct(f["singling"]), pct(f["linkability"])])
-    rep.table(["Hospital", "File", "Copies", "Very close records", "Membership score (range)",
-               "Sensitive facts (points)", "Singling out", "Linking"],
-              rows, [2.1, 1.7, 1.3, 1.8, 3.4, 1.9, 1.6, 1.4], font=8.5)
-    rep.p("Green: within the expected range. Amber: needs attention. Red: the rule of "
-          "the release check is not met.", italic=True, size=9.5)
+    rep.table(["Hospital", "File", "Exact matches", "DCR share", "Membership AUC [95% CI]",
+               "Attribute advantage (pp)", "Singling out", "Linkability"],
+              rows, [2.0, 1.6, 1.4, 1.5, 3.6, 2.0, 1.6, 1.6], font=8)
+    rep.p(LEGEND, italic=True, size=8.5)
 
-    rep.h2("What stands out")
-    close_fail = [f"{s['short']} {FILE_LABEL[f['run_id']]} ({pct(f['closer'])})"
-                  for s, f in all_files if closeness_reading(f)[0] == "fail"]
-    mia_att = [f"{s['short']} {FILE_LABEL[f['run_id']]} ({f['mia_auc']:.2f})"
-               for s, f in all_files if round(f["mia_ci"][0], 2) > 0.50]
-    mst_close = [s["short"] for s in sites if s["files"][MST]["closer"] > 0]
-    worst_s = max(f["singling"] or 0 for _, f in all_files)
-    worst_l = max(f["linkability"] or 0 for _, f in all_files)
-    worst_aia = max(max(a["adv"] for a in f["aia"]) for _, f in all_files)
-    out = ["No file at any hospital contains a copy of a real record."]
-    if close_fail:
-        out.append("Very close records exceed the 10% limit in: " + "; ".join(close_fail)
-                   + ". These files are not proposed for release.")
-    if mst_close:
-        out.append("File A (MST) has no very close records at any hospital except "
-                   + ", ".join(mst_close) + ". The reason for that difference is not "
-                   "yet understood.")
-    if mia_att:
-        passing = [f"{s['short']} {FILE_LABEL[f['run_id']]}" for s, f in all_files
-                   if round(f["mia_ci"][0], 2) > 0.50 and f["verdicts"]["controlled"]["passed"]]
-        out.append("The membership test is slightly better than guessing in: "
-                   + "; ".join(mia_att) + ". The effect is small, but it is measurable."
-                   + (" " + " and ".join(passing) + " pass the release check, which "
-                      "does not look at this test." if passing else ""))
-    out.append(f"Sensitive facts: the largest advantage found anywhere is "
-               f"{100 * worst_aia:+.1f} percentage points.")
-    out.append(f"Singling out is at most {pct(worst_s)} and linking at most "
-               f"{pct(worst_l)} across all files.")
-    out.append("At the smaller hospitals the ranges are wide, so their results are "
-               "less certain than those of the larger ones.")
-    rep.bullets(out)
-
-    rep.h2("The mathematical guarantee")
-    eps = sorted({f["epsilon"] for _, f in all_files if f["is_dp"]})
-    rep.p("File A at every hospital was produced with differential privacy: the file "
-          "would have come out almost the same whether or not any single patient's "
-          "record had been included. The strength of that guarantee is set by a number "
-          f"called epsilon (smaller is stronger). All hospitals used epsilon = "
-          f"{', '.join(f'{e:g}' for e in eps)}, which is a permissive setting. It is one "
-          f"safeguard among several and not proof of anonymity on its own. File B has "
-          f"no such guarantee.")
-
-    rep.h1("4. Quality checks")
-    rep.p("Quality matters for data protection because a shared file should be fit "
-          "for its research purpose, and because researchers must know its limits.")
+    rep.h1("5. Fidelity and clinical coherence")
     rows = []
     for s in sites:
         A, B = s["files"][MST], s["files"][TVAE]
-        rows.append([s["short"], f"{A['floor_ks']:.2f}", f"{A['ks']:.2f}", f"{B['ks']:.2f}",
+        rows.append([s["short"], f"{A['floor_ks']:.3f}", f"{A['ks']:.3f}", f"{B['ks']:.3f}",
+                     f"{A['floor_tvd']:.3f}", f"{A['tvd']:.3f}", f"{B['tvd']:.3f}",
                      pct(A["viol_rows_real"]), pct(A["viol_rows"]), pct(B["viol_rows"])])
-    rep.table(["Hospital", "Numeric difference: natural level", "File A", "File B",
-               "Records breaking a clinical rule: real patients", "File A", "File B"],
-              rows, [2.3, 2.6, 1.4, 1.4, 3.0, 1.4, 1.4], font=9)
-    rep.bullets([
-        "Numeric difference runs from 0 (identical to real data) to 1. The natural "
-        "level is the difference between two groups of real patients; it is larger at "
-        "small hospitals, so files can only be compared with their own hospital's "
-        "natural level.",
-        "File B is closer to reality on numeric values at every hospital; File A is "
-        "closer on categories such as diagnoses and medication.",
-        "Synthetic records break clinical rules far more often than real ones. Where "
-        "the figures look low (hospitals with few rules), that reflects a less "
-        "demanding check and not a better file.",
-        "At every hospital a computer can tell synthetic records from real ones. The "
-        "files suit method development, testing and teaching. They do not replace real "
-        "data for exact medical conclusions.",
-    ])
+    rep.table(["Hospital", "KS: real", "A", "B", "TVD: real", "A", "B",
+               "Records with violation: real", "A", "B"],
+              rows, [2.2, 1.4, 1.2, 1.2, 1.4, 1.2, 1.2, 2.2, 1.3, 1.3], font=8)
+    rep.p("'Real' is the same statistic between training and holdout patients. It grows "
+          "as cohorts shrink, so each file is compared with its own hospital's reference. "
+          f"C2ST AUC is at least {min(f['c2st'] for _, f in all_files):.2f} for every file.",
+          italic=True, size=8.5)
 
-    rep.h1("5. The release check and its verdicts")
-    explain_levels(rep)
+    rep.h1("6. Release gate")
+    rep.p(GATE_TEXT)
     rows = []
     for s in sites:
         for rid in (MST, TVAE):
             f = s["files"][rid]
             v = f["verdicts"]
-            why = (reason_plain(v["controlled"]["reasons"]) if not v["controlled"]["passed"]
-                   else reason_plain(v["release"]["reasons"]) if not v["release"]["passed"] else "")
-            where = ("fails both: " if not v["controlled"]["passed"]
-                     else "fails open publication: " if not v["release"]["passed"] else "")
+            why = ("; ".join(v["controlled"]["reasons"]) if not v["controlled"]["passed"]
+                   else "; ".join(v["release"]["reasons"]) if not v["release"]["passed"] else "none")
             rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})",
-                         f"{pct(f['check_rate'], 2)} (limits {pct(v['release']['coherence_limit'], 1)} "
-                         f"/ {pct(v['controlled']['coherence_limit'], 1)})",
-                         pct(f["closer"]), verdict_cell(v["release"]), verdict_cell(v["controlled"]),
-                         where + why])
-    rep.table(["Hospital", "File", "Clinical-logic errors (limits open / controlled)",
-               "Very close records (limit 10%)", "Open publication", "Controlled access", "Reason"],
-              rows, [2.0, 1.6, 3.3, 1.9, 1.9, 1.9, 3.2], font=8.5)
+                         fidelity_value("rate", f),
+                         f"{pct(v['release']['coherence_limit'], 2)} / {pct(v['controlled']['coherence_limit'], 2)}",
+                         privacy_value("dcr", f), verdict_cell(v["release"]),
+                         verdict_cell(v["controlled"]), why])
+    rep.table(["Hospital", "File", "Violations per rule check", "Limits (open / controlled)",
+               "DCR share (limit 10%)", "Open release", "Controlled access", "Failed criterion"],
+              rows, [2.0, 1.6, 1.9, 2.4, 1.8, 1.9, 1.9, 2.3], font=8)
 
-    rep.h1("6. What this report cannot tell you")
+    rep.h1("7. Findings and limitations")
+    close_fail = [f"{s['short']} {FILE_LABEL[f['run_id']]} ({pct(f['closer'])})"
+                  for s, f in all_files if closeness_reading(f)[0] == "fail"]
+    mia_att = [(s, f) for s, f in all_files if round(f["mia_ci"][0], 2) > 0.50]
+    mst_close = [s["short"] for s in sites if s["files"][MST]["closer"] > 0]
     few = [f"{s['short']} ({s['files'][MST]['rules']})" for s in sites if s["files"][MST]["rules"] < 200]
-    rep.bullets([
-        "The tests show what the attacks we ran could achieve. A different attack, or "
-        "an attacker with more background information, might do better.",
-        "Each file is a single run of its method. Another run would give slightly "
-        "different numbers, and some verdicts were decided by small margins.",
-        "The release check does not cover the attack tests of section 3.",
-        "The clinical-logic check is only as demanding as the rules that could be "
-        "derived at each hospital. " + (("Few rules were available at "
-        + " and ".join(few) + ", so passing is easier there.") if few else ""),
-        "The tests were run by the project team with the project's own software and "
-        "have not been repeated by an independent party.",
-        "This report covers the structured files only. The synthetic clinical notes "
-        "are evaluated separately.",
-    ])
+    out = ["No file reproduces a training record."]
+    if close_fail:
+        out.append("DCR share exceeds the 10% limit for " + "; ".join(close_fail)
+                   + ". These files are not proposed for release.")
+    if mst_close:
+        out.append("File A (MST) has a DCR share of 0% at every hospital except "
+                   + ", ".join(mst_close) + "; the cause of that difference is not "
+                   "established.")
+    if mia_att:
+        passing = [f"{s['short']} {FILE_LABEL[f['run_id']]}" for s, f in mia_att
+                   if f["verdicts"]["controlled"]["passed"]]
+        out.append("Membership inference is above chance for "
+                   + "; ".join(f"{s['short']} {FILE_LABEL[f['run_id']]} (AUC {f['mia_auc']:.2f})"
+                               for s, f in mia_att)
+                   + ". The effects are small."
+                   + (" " + " and ".join(passing) + " meet the gate criteria, which do "
+                      "not include this test." if passing else ""))
+    out.append(f"Across all files the attribute-inference advantage is at most "
+               f"{100 * max(max(a['adv'] for a in f['aia']) for _, f in all_files):+.1f} "
+               f"percentage points, singling-out risk at most "
+               f"{pct(max(f['singling'] or 0 for _, f in all_files))} and linkability at "
+               f"most {pct(max(f['linkability'] or 0 for _, f in all_files))}.")
+    out.append("Every file is distinguishable from real data and violates clinical rules "
+               "far more often than real patients. The files suit method development, "
+               "testing and teaching; they do not replace real data for inference.")
+    out.append("Limitations: attack results are lower bounds on risk [8]; each file is a "
+               "single run; the gate excludes the attack results; intervals are wide at "
+               "the smaller hospitals; the evaluation has not been independently "
+               "replicated."
+               + (f" The coherence criterion is only as strict as the rule set mined at "
+                  f"each hospital, and few rules were available at {' and '.join(few)}."
+                  if few else ""))
+    rep.bullets(out)
 
-    rep.h1("7. Open points")
+    rep.h1("8. Open points")
     rep.bullets([
-        "Each hospital should confirm that the list of allowed value ranges used for "
-        "File A was reviewed there before training, and attach it.",
-        "The conditions of controlled access are to be fixed: who may apply, which "
-        "agreement they sign, where files are stored and for how long.",
-    ] + ([f"{', '.join(s['short'] for s in not_reached)}: no file passes yet; a "
-          f"corrected file is being prepared and will be checked again."] if not_reached else [])
-      + ["Barcelona has not started."])
+        "Each hospital should confirm that the public domain declaration used for File A "
+        "was reviewed there before fitting, and attach it.",
+        "The conditions of controlled access remain to be fixed: eligible applicants, "
+        "data-use agreement, hosting and retention.",
+        "The linked synthetic clinical notes are evaluated separately.",
+    ] + ([f"{', '.join(s['short'] for s in not_reached)}: no file meets the criteria yet; "
+          f"a distance-filtered file is being prepared and will be gated again."]
+         if not_reached else []) + ["Barcelona has not started."])
+    rep.p("The figures above are evidence. Whether a file is anonymous in the sense of "
+          "data protection law is a legal assessment for each hospital's DPO.",
+          italic=True, size=9)
 
-    rep.h1("Annex. Words used in this report")
-    rep.table(["Term", "Meaning"], [[t, m] for t, m in GLOSSARY], [4, 9.2], font=9)
+    add_references(rep)
     path = os.path.join(out_dir, "DPO_report_Central_overview.docx")
     rep.save(path)
     return path
