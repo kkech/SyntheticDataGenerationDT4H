@@ -401,6 +401,7 @@ def fig_privacy(sites, path, highlight=None):
 
 # ---------------------------------------------------------------- docx tools
 
+VERSION = "1.0"
 NUMBER_WORD = {2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven",
                8: "Eight", 9: "Nine", 10: "Ten"}
 GREEN, AMBER, RED, GREY, BLUE = "DFF0D8", "FCEFD0", "F8D7DA", "EEEEEE", "DCE6F1"
@@ -434,6 +435,15 @@ def _field(paragraph, instr):
 class Report:
     def __init__(self, title, subtitle, site_line):
         self.doc = Document()
+        props = self.doc.core_properties
+        props.title = f"{title}. {subtitle}. {site_line}"
+        props.author = "DataTools4Heart, CardioSynth"
+        props.last_modified_by = "DataTools4Heart, CardioSynth"
+        props.subject = "Privacy and quality evaluation of synthetic data"
+        props.comments = ""
+        zoom = self.doc.settings.element.find(qn("w:zoom"))
+        if zoom is not None and zoom.get(qn("w:percent")) is None:
+            zoom.set(qn("w:percent"), "100")   # required by the schema; the template omits it
         sec = self.doc.sections[0]
         sec.page_width, sec.page_height = Cm(21.0), Cm(29.7)
         sec.left_margin = sec.right_margin = Cm(2.2)
@@ -457,7 +467,7 @@ class Report:
         hp.runs[0].font.color.rgb = grey
         fp = sec.footer.paragraphs[0]
         fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        for part in ("Draft  |  page ", "PAGE", " of ", "NUMPAGES"):
+        for part in (f"Version {VERSION}  |  page ", "PAGE", " of ", "NUMPAGES"):
             r = _field(fp, part) if part.isupper() else fp.add_run(part)
             r.font.size = Pt(8)
             r.font.color.rgb = grey
@@ -476,14 +486,14 @@ class Report:
         r = p.add_run(site_line)
         r.bold = True
         r.font.size = Pt(12)
-        p.paragraph_format.space_after = Pt(4)
         p_pr = p._p.get_or_add_pPr()          # a rule under the title block
         borders = OxmlElement("w:pBdr")
         bottom = OxmlElement("w:bottom")
         for k, v in (("val", "single"), ("sz", "10"), ("space", "6"), ("color", "1F3A5F")):
             bottom.set(qn(f"w:{k}"), v)
         borders.append(bottom)
-        p_pr.append(borders)
+        p_pr.append(borders)                  # before spacing: the schema fixes the order
+        p.paragraph_format.space_after = Pt(4)
 
     def h1(self, text):
         self.doc.add_heading(text, level=1)
@@ -633,15 +643,15 @@ def status_cell(status, text=None):
 # ------------------------------------------------------- metric definitions
 
 REFERENCES = [
-    "Article 29 Data Protection Working Party. Opinion 05/2014 on Anonymisation Techniques (WP216). 2014.",
-    "Dwork C, Roth A. The algorithmic foundations of differential privacy. Found Trends Theor Comput Sci. 2014;9:211-407.",
+    "Article 29 Data Protection Working Party. Opinion 05/2014 on Anonymisation Techniques (WP216). Adopted 10 April 2014.",
+    "Dwork C, Roth A. The algorithmic foundations of differential privacy. Found Trends Theor Comput Sci. 2014;9(3-4):211-407.",
     "McKenna R, Miklau G, Sheldon D. Winning the NIST contest: a scalable and general approach to differentially private synthetic data. J Priv Confid. 2021;11(3).",
-    "Xu L, Skoularidou M, Cuesta-Infante A, Veeramachaneni K. Modeling tabular data using conditional GAN. NeurIPS. 2019.",
-    "Giomi M, Boenisch F, Wehmeyer C, Tasnadi B. A unified framework for quantifying privacy risk in synthetic data. Proc Priv Enhancing Technol. 2023;(2):312-328.",
-    "Gower JC. A general coefficient of similarity and some of its properties. Biometrics. 1971;27:857-871.",
+    "Xu L, Skoularidou M, Cuesta-Infante A, Veeramachaneni K. Modeling tabular data using conditional GAN. Advances in Neural Information Processing Systems (NeurIPS). 2019.",
+    "Giomi M, Boenisch F, Wehmeyer C, Tasn\u00e1di B. A unified framework for quantifying privacy risk in synthetic data. Proc Priv Enhancing Technol. 2023;2023(2):312-328.",
+    "Gower JC. A general coefficient of similarity and some of its properties. Biometrics. 1971;27(4):857-871.",
     "Platzer M, Reutterer T. Holdout-based empirical assessment of mixed-type synthetic data. Front Big Data. 2021;4:679939.",
-    "Stadler T, Oprisanu B, Troncoso C. Synthetic data: anonymisation groundhog day. USENIX Security Symposium. 2022.",
-    "Lopez-Paz D, Oquab M. Revisiting classifier two-sample tests. ICLR. 2017.",
+    "Stadler T, Oprisanu B, Troncoso C. Synthetic data: anonymisation groundhog day. 31st USENIX Security Symposium. 2022:1451-1468.",
+    "Lopez-Paz D, Oquab M. Revisiting classifier two-sample tests. International Conference on Learning Representations (ICLR). 2017.",
 ]
 
 STRATUM = {"female": "women", "male": "men", "age_under_65": "age < 65",
@@ -653,7 +663,12 @@ SENSITIVE_SHORT = {
     "nyha_nyha_pET": "NYHA", "nyha_nyha": "NYHA",
 }
 f3 = lambda v: "n/a" if v is None else f"{v:.3f}"
-signed = lambda v, d=3: "n/a" if v is None else f"{v:+.{d}f}"
+signed = lambda v, d=3: "not estimable" if v is None else f"{v:+.{d}f}"
+
+
+def auc_range(base):
+    lo, hi = base
+    return f"real AUC {lo:.2f}" if f"{lo:.2f}" == f"{hi:.2f}" else f"real AUC {lo:.2f} to {hi:.2f}"
 
 
 def ci_cell(auc, ci, colour=True):
@@ -798,9 +813,10 @@ GROUPS = [
     ]),
     ("Clinical coherence", "Holdout", [
         M("rate", "Violations per rule check",
-          "Implication rules that hold in the training data (for example, a death flag "
-          "implies a time to death) are checked on every record. Share of applicable "
-          "checks violated; the statistic the release gate uses.",
+          "Rules that hold in the training data are checked on every record: mainly "
+          "implications (for example, a death flag implies a time to death), plus valid "
+          "categories and time windows. Share of applicable checks violated; the "
+          "statistic the release gate uses.",
           lambda f: f"{pct(f['check_rate_real'], 3)}; limits "
                     f"{pct(f['verdicts']['release']['coherence_limit'], 2)} / "
                     f"{pct(f['verdicts']['controlled']['coherence_limit'], 2)}",
@@ -885,7 +901,7 @@ def survival_rows(A, B):
 def utility_rows(A, B):
     ua, ub = A["utility"], B["utility"]
     base = ua["baseline"] or ub["baseline"]
-    ref = f"0 (real AUC {base[0]:.2f} to {base[1]:.2f})" if base else "0"
+    ref = f"0 ({auc_range(base)})" if base else "0"
     keys = ("gap", "gap_lr", "brier", "subgroup", "augment")
     return [[UTILITY_DEFS[i][0], ref if i == 0 else "0", signed(ua[k]), signed(ub[k])]
             for i, k in enumerate(keys)]
@@ -898,11 +914,12 @@ LEGEND = ("Shading marks results that have a defined criterion. Green: criterion
 GATE_TEXT = ("The release gate is an automatic check with fixed criteria: expected "
              "schema and format; no exact match with a training record; violations per "
              "rule check at most max(10 x holdout rate, holdout rate + 1 percentage "
-             "point) for open release, and + 3 points for controlled access (release "
-             "to registered researchers under a data-use agreement); and at most 10% of "
-             "records below the holdout DCR threshold under either policy. The gate "
-             "does not use the attack results. Which access policy applies to released "
-             "files is decided by the consortium.")
+             "point) for open release, or max(20 x holdout rate, holdout rate + 3 "
+             "percentage points) for controlled access (release to registered "
+             "researchers under a data-use agreement); and at most 10% of records below "
+             "the holdout DCR threshold under either policy. The gate does not use the "
+             "attack results. Which access policy applies to released files is decided "
+             "by the consortium.")
 
 
 def methods_text(A, central=False):
@@ -1043,8 +1060,8 @@ def build_site_report(site, today, out_dir, scale, figures, n_sites):
     rep = Report("Synthetic heart-failure data",
                  "Privacy and quality evaluation: report for the Data Protection Officer",
                  site["name"])
-    rep.p(f"Draft of {today}. Source: evaluation reports produced at the site; release "
-          f"gate of {nice_date(A['gate_date'])}.", italic=True, size=9)
+    rep.p(f"Version {VERSION}, {today}. Source: evaluation reports produced at the site; "
+          f"release gate of {nice_date(A['gate_date'])}.", italic=True, size=9)
 
     rep.h1("1. Results at a glance")
     rep.p(f"This report presents the evaluation of two synthetic files of {A['rows']:,} "
@@ -1165,6 +1182,7 @@ def build_site_report(site, today, out_dir, scale, figures, n_sites):
         "The complete technical reports behind every figure, including per-column and "
         "per-rule detail, are available on request.",
     ])
+    rep.doc.add_paragraph().paragraph_format.space_after = Pt(0)
     rep.p("The results above are evidence. Whether a file is anonymous in the sense of "
           "data protection law is a legal assessment for the DPO; which access policy "
           "applies is decided by the consortium.", italic=True, size=9)
@@ -1203,8 +1221,8 @@ def build_central_report(sites, today, out_dir, scale, figures):
     rep = Report("Synthetic heart-failure data",
                  "Privacy and quality evaluation: overview for Data Protection Officers",
                  "Central overview of all participating hospitals")
-    rep.p(f"Draft of {today}. A report with the same structure exists for each hospital; "
-          f"this overview sets their results side by side.", italic=True, size=9)
+    rep.p(f"Version {VERSION}, {today}. A report with the same structure exists for each "
+          f"hospital; this overview sets their results side by side.", italic=True, size=9)
     n_sites = len(sites)
     total_patients = sum(s["files"][MST]["n_train"] + s["files"][MST]["n_holdout"] for s in sites)
     reached = [s for s in sites if any(f["verdicts"]["controlled"]["passed"] for f in s["files"].values())]
@@ -1323,7 +1341,7 @@ def build_central_report(sites, today, out_dir, scale, figures):
             u = s["files"][rid]["utility"]
             base = u["baseline"]
             rows.append([s["short"] if rid == MST else "", f"{FILE_LABEL[rid][-1]} ({METHOD[rid]})",
-                         f"{u['n_targets']}" + (f" (real AUC {base[0]:.2f} to {base[1]:.2f})" if base else ""),
+                         f"{u['n_targets']}" + (f" ({auc_range(base)})" if base else ""),
                          signed(u["gap"]), signed(u["gap_lr"]), signed(u["brier"]),
                          signed(u["subgroup"]), signed(u["augment"])])
     rep.table(["Hospital", "File", "Targets", "TSTR AUC gap", "Logistic gap", "Brier gap",
@@ -1408,6 +1426,7 @@ def build_central_report(sites, today, out_dir, scale, figures):
         "are evaluated separately.",
     ] + ([f"{', '.join(s['short'] for s in not_reached)}: no file meets the gate criteria "
           f"at present."] if not_reached else []) + ["Barcelona has not started."])
+    rep.doc.add_paragraph().paragraph_format.space_after = Pt(0)
     rep.p("The results above are evidence. Whether a file is anonymous in the sense of "
           "data protection law is a legal assessment for each hospital's DPO; which "
           "access policy applies is decided by the consortium.", italic=True, size=9)
