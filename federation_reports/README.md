@@ -35,9 +35,13 @@ controlled access.
 1. Amsterdam: the distance-filtered TVAE seed-0 candidate, its row map and its
    gate report (to be produced on the Amsterdam VM with
    `postprocess_candidate.py --no-snap`, then `release_gate.py --file`).
-2. Every site's `public_domains.json`. Four different declarations were used
-   (hash prefixes `756745e7` Amsterdam v2.2, `7b486344` Brno and Rome,
-   `283379d2` Bucharest, `111791df` Utrecht, London and Stockholm).
+2. Every site's `public_domains.json` as a file. The 101 declared ranges are
+   identical at all seven sites (checked against the repository versions); the
+   four fingerprints differ only in the review flag and its metadata
+   (`756745e7` Amsterdam v2.2 and `7b486344` Brno and Rome: flag set locally;
+   `283379d2` Bucharest: flag set in the site's commit; `111791df` Utrecht,
+   London and Stockholm: flag set centrally on the `deploy` branch, 23 Sep 2026).
+   What is missing is each site's confirmation of who reviewed the ranges.
 3. Utrecht: preprocessing summary, numeric-missing encoding map, column
    profiles and figures (left out of the site's export).
 4. Amsterdam v2.2: preprocessing summary and encoding map (the v2.2

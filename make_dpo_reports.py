@@ -46,13 +46,15 @@ SITES = [
          folders={MST: "bucharest/all_runs", TVAE: "bucharest/all_runs"}),
     dict(key="london", short="London", name="University College London Hospital (United Kingdom)",
          folders={MST: "london/mst_results", TVAE: "london/tvae_results"}, gate_offsite=True,
+         central_review=True,
          gate_folders={MST: "london/nyha_decoded/mst_results", TVAE: "london/nyha_decoded/tvae_results"}),
     dict(key="rome", short="Rome", name="Fondazione Policlinico A. Gemelli IRCCS, Rome (Italy)",
          folders={MST: "rome/all_runs", TVAE: "rome/all_runs"}),
     dict(key="stockholm", short="Stockholm", name="Region Stockholm (Sweden)",
-         folders={MST: "stockholm/mst_results", TVAE: "stockholm/tvae_results"}, gate_offsite=True),
+         folders={MST: "stockholm/mst_results", TVAE: "stockholm/tvae_results"}, gate_offsite=True,
+         central_review=True),
     dict(key="utrecht", short="Utrecht", name="UMC Utrecht (Netherlands)",
-         folders={MST: "utrecht/mst_results", TVAE: "utrecht/tvae_results"}),
+         folders={MST: "utrecht/mst_results", TVAE: "utrecht/tvae_results"}, central_review=True),
 ]
 
 FILE_LABEL = {MST: "File A", TVAE: "File B"}
@@ -989,10 +991,13 @@ def process_section(rep, scale, figures, n_sites, site=None):
          f"{NUMBER_WORD.get(n_sites, n_sites).lower()} hospitals, and every file was "
          f"judged against the same criteria. Each hospital's patient records were "
          f"processed inside that hospital, and the hospitals' records were never "
-         f"combined. The software was corrected and extended while the hospitals were "
-         f"running it, so not every hospital used exactly the same version; each run "
-         f"records the version it used. Where a hospital departed from the standard "
-         f"procedure, its report says so."),
+         f"combined. The parts of the software that train the models, compute the "
+         f"tests and apply the release criteria were identical at every hospital. Later "
+         f"versions added only practical features (choosing which methods to run, "
+         f"resuming after an interruption, a separate folder per model) and one "
+         f"correction that lets the survival step skip an outcome a hospital does not "
+         f"record. Each run records the version it used. Where a hospital departed from "
+         f"the standard procedure, its report says so."),
         ("A repeatable process.",
          "The whole process runs from a single command. Each run records what is needed "
          "to repeat it exactly: the software versions, the settings, the random starting "
@@ -1192,9 +1197,11 @@ def build_site_report(site, today, out_dir, scale, figures, n_sites):
 
     rep.h1("7. Open points and decision")
     rep.bullets([
-        "Confirm that the public domain declaration (numeric bounds) used for File A was "
-        "reviewed at this site before fitting, and attach it; the differential-privacy "
-        "guarantee depends on it.",
+        "The numeric bounds used for File A are the same 101 ranges at every hospital. "
+        + ("For this hospital their review was recorded centrally by the project on "
+           "23 September 2026, not at the hospital. " if site.get("central_review") else "")
+        + "Confirm who reviewed them for this hospital and when, and attach the "
+        "declaration; the differential-privacy guarantee depends on it.",
         "The conditions of controlled access remain to be fixed by the project: "
         "eligible applicants, data-use agreement, hosting and retention.",
         "This report covers the structured files. The linked synthetic clinical notes "
@@ -1440,8 +1447,10 @@ def build_central_report(sites, today, out_dir, scale, figures):
 
     rep.h1("8. Open points")
     rep.bullets([
-        "Each hospital should confirm that the public domain declaration used for File A "
-        "was reviewed there before fitting, and attach it.",
+        "The numeric bounds used for File A are the same 101 ranges at every hospital. "
+        "Each hospital should confirm who reviewed them and when, and attach the "
+        "declaration; for Utrecht, London and Stockholm the review was recorded "
+        "centrally by the project.",
         "The conditions of controlled access remain to be fixed: eligible applicants, "
         "data-use agreement, hosting and retention.",
         "The linked synthetic clinical notes are evaluated separately.",
