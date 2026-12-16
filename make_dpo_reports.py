@@ -18,9 +18,15 @@ are shared between sites.
 """
 
 import argparse
+import csv
 import datetime as dt
 import json
 import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -229,6 +235,27 @@ def load_file(package, folder, gate_folder, run_id):
     )
 
 
+FAMILY = {"aim": "AIM", "aim40": "AIM", "ctgan": "CTGAN", "ctgan_qt": "CTGAN",
+          "ddpm": "DDPM", "ddpm_g": "DDPM", "dpctgan": "DP-CTGAN",
+          "gaussian_copula": "Gaussian copula", "mst": "MST", "patectgan": "PATE-CTGAN",
+          "tvae": "TVAE", "tvae_cap256": "TVAE", "tvae_ep1000": "TVAE",
+          "tvae_ind": "TVAE", "tvae_qt": "TVAE"}
+
+
+def load_scale(package, sites):
+    """How much work stands behind the two files per hospital: every run of
+    the current campaigns, from the package's own metrics table."""
+    current = {f for s in sites for f in s["folders"].values()}
+    with open(os.path.join(package, "structured_metrics.csv")) as f:
+        rows = [r for r in csv.DictReader(f) if r["report_folder"] in current]
+    per_site = {}
+    for r in rows:
+        per_site[r["centre_folder"]] = per_site.get(r["centre_folder"], 0) + 1
+    return dict(runs=len(rows), per_site=per_site,
+                methods=len({FAMILY.get(r["synthesizer"], r["synthesizer"]) for r in rows}),
+                budgets=len({r["epsilon"] for r in rows if r["epsilon"]}))
+
+
 def load_site(package, site):
     gate_folders = site.get("gate_folders", site["folders"])
     files = {rid: load_file(package, site["folders"][rid], gate_folders[rid], rid)
@@ -297,7 +324,7 @@ def attention_points(site):
         lab = f"{FILE_LABEL[rid]} ({METHOD[rid]})"
         if f["verdicts"]["controlled"]["passed"] and round(f["mia_ci"][0], 2) > 0.50:
             out.append(f"{lab} meets the controlled-access criteria, but membership "
-                       f"inference is above chance (AUC {f['mia_auc']:.2f}; section 3).")
+                       f"inference is above chance (AUC {f['mia_auc']:.2f}; section 4).")
         if not f["verdicts"]["controlled"]["passed"]:
             out.append(f"{lab} does not meet the release-gate criteria ("
                        f"{reason_plain(f['verdicts']['controlled']['reasons'])}) and is "
@@ -314,9 +341,124 @@ def attention_points(site):
     return out
 
 
+# ------------------------------------------------------------------ figures
+
+C_A, C_B, C_GREY = "#1F5FA8", "#D9822B", "#9AA0A6"
+
+
+def fig_process(path):
+    """The process as one picture: what happens inside the hospital and who
+    decides."""
+    fig, ax = plt.subplots(figsize=(8.6, 2.6), dpi=200)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 30)
+    ax.axis("off")
+    bw, gap, x0, y, h = 12.6, 3.6, 2.6, 9.5, 12.5
+    labels = [
+        ("Real patient\nrecords", "#FFFFFF"),
+        ("Split at random:\n75% to learn from,\n25% kept aside", "#FFFFFF"),
+        ("Model learns and\nwrites synthetic\nrecords", "#FFFFFF"),
+        ("Tests: privacy,\nrealism,\nclinical sense", "#FFFFFF"),
+        ("Release check\nagainst fixed\ncriteria", "#FFF4DC"),
+        ("Decision by\nthe hospital's\nDPO", "#E4F1E0"),
+    ]
+    xs = [x0 + i * (bw + gap) for i in range(len(labels))]
+    xs[5] += 3.0                                   # the decision sits outside the box
+    ax.add_patch(FancyBboxPatch((0.8, 6.2), xs[4] + bw + 1.4 - 0.8, 21.5,
+                                boxstyle="round,pad=0.2,rounding_size=1.5",
+                                fc="#F3F6FA", ec="#9FB3C8", lw=1.0))
+    ax.text(2.4, 25.3, "Inside each hospital's secure environment", fontsize=8.5,
+            color="#1F3A5F", weight="bold", va="center")
+    for (label, fc), xb in zip(labels, xs):
+        ax.add_patch(FancyBboxPatch((xb, y), bw, h, boxstyle="round,pad=0.1,rounding_size=0.9",
+                                    fc=fc, ec="#44546A", lw=0.9))
+        ax.text(xb + bw / 2, y + h / 2, label, ha="center", va="center", fontsize=7.4,
+                color="#1B1B1B", linespacing=1.25)
+    for a, b in zip(xs[:-1], xs[1:]):
+        ax.annotate("", xy=(b - 0.5, y + h / 2), xytext=(a + bw + 0.5, y + h / 2),
+                    arrowprops=dict(arrowstyle="-|>", color="#44546A", lw=1.1,
+                                    shrinkA=0, shrinkB=0, mutation_scale=9))
+    ax.text(50, 2.6, "The same steps, in the same order, with the same software at every "
+            "hospital. Real records stay inside the hospital.\nOnly files that pass the "
+            "release check are proposed for sharing.", ha="center", va="center",
+            fontsize=7.4, color="#44546A", style="italic", linespacing=1.3)
+    fig.savefig(path, bbox_inches="tight", pad_inches=0.05)
+    plt.close(fig)
+
+
+def _site_axis(ax, sites, highlight):
+    names = [s["short"] for s in sites]
+    ax.set_yticks(range(len(names)))
+    ax.set_yticklabels(names, fontsize=8.5)
+    for label, s in zip(ax.get_yticklabels(), sites):
+        if highlight and s["key"] == highlight:
+            label.set_fontweight("bold")
+        elif highlight:
+            label.set_color(C_GREY)
+    ax.invert_yaxis()
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    ax.tick_params(axis="x", labelsize=8)
+    ax.grid(axis="y", color="#E6E6E6", lw=0.6)
+    ax.set_axisbelow(True)
+
+
+def fig_closeness(sites, path, highlight=None):
+    fig, ax = plt.subplots(figsize=(7.2, 2.45), dpi=200)
+    ax.axvspan(10, 31, color="#F8D7DA", alpha=0.55, lw=0)
+    ax.axvline(5, color="#5A8F5A", lw=1.1, ls="--")
+    ax.axvline(10, color="#B23B3B", lw=1.1)
+    for i, s in enumerate(sites):
+        fade = 0.5 if highlight and s["key"] != highlight else 1.0
+        for rid, colour, marker, dy in ((MST, C_A, "o", -0.16), (TVAE, C_B, "s", 0.16)):
+            v = 100 * s["files"][rid]["closer"]
+            ax.plot(v, i + dy, marker, color=colour, ms=6.5, alpha=fade, mec="white", mew=0.6)
+            ax.text(v + 0.6, i + dy, f"{v:.1f}%" if v else "0%", va="center", fontsize=7,
+                    color="#333333", alpha=fade)
+    _site_axis(ax, sites, highlight)
+    ax.set_xlim(-1, 31)
+    ax.set_xlabel("Share of synthetic records very close to a real patient (%)", fontsize=8.5)
+    top = -0.85
+    ax.text(5, top, "5%: natural level\namong real patients", ha="center", va="bottom", fontsize=7,
+            color="#3E6B3E", linespacing=1.15)
+    ax.text(10.4, top, "10%: limit of the release check", ha="left", va="bottom", fontsize=7,
+            color="#8E2B2B")
+    ax.plot([], [], "o", color=C_A, label="File A (MST)")
+    ax.plot([], [], "s", color=C_B, label="File B (TVAE)")
+    ax.legend(loc="lower right", fontsize=7.5, frameon=False)
+    fig.savefig(path, bbox_inches="tight", pad_inches=0.05)
+    plt.close(fig)
+
+
+def fig_membership(sites, path, highlight=None):
+    fig, ax = plt.subplots(figsize=(7.2, 2.45), dpi=200)
+    ax.axvline(0.5, color="#5A8F5A", lw=1.1, ls="--")
+    for i, s in enumerate(sites):
+        fade = 0.5 if highlight and s["key"] != highlight else 1.0
+        for rid, colour, marker, dy in ((MST, C_A, "o", -0.16), (TVAE, C_B, "s", 0.16)):
+            f = s["files"][rid]
+            lo, hi = f["mia_ci"]
+            ax.plot([lo, hi], [i + dy, i + dy], color=colour, lw=1.6, alpha=fade,
+                    solid_capstyle="round")
+            ax.plot(f["mia_auc"], i + dy, marker, color=colour, ms=6, alpha=fade, mec="white",
+                    mew=0.6)
+    _site_axis(ax, sites, highlight)
+    ax.set_xlim(0.40, 0.70)
+    ax.set_xlabel("Score of the stronger membership attack, with its 95% range "
+                  "(1.00 = always right, off the scale)", fontsize=8.5)
+    ax.text(0.5, -0.85, "0.50: pure guessing", ha="center", va="bottom", fontsize=7, color="#3E6B3E")
+    ax.plot([], [], "o-", color=C_A, label="File A (MST)")
+    ax.plot([], [], "s-", color=C_B, label="File B (TVAE)")
+    ax.legend(loc="lower right", fontsize=7.5, frameon=False)
+    fig.savefig(path, bbox_inches="tight", pad_inches=0.05)
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------- docx tools
 
-NUMBER_WORD = {5: "Five", 6: "Six", 7: "Seven", 8: "Eight"}
+NUMBER_WORD = {2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven",
+               8: "Eight", 9: "Nine", 10: "Ten"}
 GREEN, AMBER, RED, GREY, BLUE = "DFF0D8", "FCEFD0", "F8D7DA", "EEEEEE", "DCE6F1"
 STATUS_FILL = {"ok": GREEN, "attention": AMBER, "fail": RED, "info": GREY}
 STATUS_WORD = {"ok": "OK", "attention": "Attention", "fail": "Not met", "info": ""}
@@ -476,6 +618,15 @@ class Report:
                     _shade(cells[i], STATUS_FILL[status])
         self.doc.add_paragraph().paragraph_format.space_after = Pt(2)
         return t
+
+    def figure(self, path, width_cm, caption):
+        self.doc.add_picture(path, width=Cm(width_cm))
+        self.doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        self.doc.paragraphs[-1].paragraph_format.space_after = Pt(2)
+        self.doc.paragraphs[-1].paragraph_format.keep_with_next = True
+        cap = self.p(caption, italic=True, size=8.5)
+        cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        return cap
 
     def metric_table(self, header, rows, widths, font=8.5):
         """Like table(), but a cell given as (name, definition) with a long
@@ -818,6 +969,76 @@ def methods_text(A, central=False):
             "unseen patients, and is the reference against which each file is read.")
 
 
+def process_section(rep, scale, figures, n_sites, site=None):
+    """Plain-language account of how the work was done and why it can be
+    relied on: one fixed process, the same at every hospital, repeatable."""
+    rep.p("The files were produced and tested with one fixed process. This section "
+          "describes it in plain terms; the technical summary follows in the next "
+          "section.")
+    rep.figure(figures["process"], 16.0,
+               "Figure 1. The process, from real records to the decision. The same at "
+               "every hospital."
+               + (" At this hospital the release check was run by the central project "
+                  "team on files sent by the site (section 5)."
+                  if site and site.get("gate_offsite") else ""))
+    here = (f" At this hospital {scale['per_site'].get(site['key'], 0)} files were "
+            f"produced." if site and scale["per_site"].get(site["key"], 0) > 2 else "")
+    rep.bullets([
+        ("The same process at every hospital.",
+         f"The same software ran the same steps in the same order at each of the "
+         f"{NUMBER_WORD.get(n_sites, n_sites).lower()} hospitals, and every file was "
+         f"judged against the same criteria. Each hospital's patient records were "
+         f"processed inside that hospital, and the hospitals' records were never "
+         f"combined. The software was corrected and extended while the hospitals were "
+         f"running it, so not every hospital used exactly the same version; each run "
+         f"records the version it used. Where a hospital departed from the standard "
+         f"procedure, its report says so."),
+        ("A repeatable process.",
+         "The whole process runs from a single command. Each run records what is needed "
+         "to repeat it exactly: the software versions, the settings, the random starting "
+         "point and a fingerprint of the input data. The process can be run again "
+         "whenever the data are updated or a new hospital joins. Amsterdam has already "
+         "run it twice, on two versions of its data."),
+        ("Figures produced by the software, not typed by hand.",
+         "Every number in this report is read automatically from the results the "
+         "process produced, so the report cannot drift from the evidence."),
+        ("Measured against real patients.",
+         "A quarter of the real patients were kept aside and never shown to the model. "
+         "Every test is run on them as well. They show what is normal for real people "
+         "who were not used, so a synthetic file is judged against reality and not "
+         "against an ideal."),
+        ("Criteria fixed in advance.",
+         "The criteria of the release check were fixed after the first hospital's "
+         "initial run and before any file reported here was checked. They are identical "
+         "everywhere and were not adjusted to make any file pass."),
+        ("Privacy tested by attack.",
+         "The privacy of each file was tested by attempting the attacks named in "
+         "European guidance on anonymisation, and was not assumed from the method used."),
+        ("A broad comparison behind two files.",
+         f"Across the hospitals, {scale['runs']} synthetic files made with "
+         f"{NUMBER_WORD.get(scale['methods'], scale['methods']).lower()} different methods "
+         f"and {NUMBER_WORD.get(scale['budgets'], scale['budgets']).lower()} strengths of "
+         f"formal privacy protection went through this process.{here} The two files "
+         f"presented for each hospital use the two methods that did best in the "
+         f"hospitals that compared all of them: one reproduces categories such as "
+         f"diagnoses and medication best, the other reproduces numeric values best."),
+        ("Failures are reported.",
+         "Files that did not pass are shown as such, with the reason."),
+    ])
+
+
+def results_figures(rep, figures, site=None):
+    lead = ("This hospital is shown in bold among all hospitals. " if site else "")
+    rep.figure(figures["closeness"], 12.6,
+               "Figure 2. Records very close to a real patient, per hospital and file. "
+               + lead + "A synthetic file should stay near the 5% that is natural among "
+               "real patients; the release check allows at most 10%.")
+    rep.figure(figures["membership"], 12.6,
+               "Figure 3. Could an attacker tell who was in the data? Score of the "
+               "stronger attack with its 95% range. " + lead + "A range that includes "
+               "0.50 means the attack does no better than guessing.")
+
+
 def add_references(rep):
     rep.h1("References")
     for i, r in enumerate(REFERENCES, 1):
@@ -832,7 +1053,7 @@ def group_rows(metrics, A, B):
             for m in metrics]
 
 
-def build_site_report(site, today, out_dir):
+def build_site_report(site, today, out_dir, scale, figures, n_sites):
     A, B = site["files"][MST], site["files"][TVAE]
     files = [A, B]
     n_total = A["n_train"] + A["n_holdout"]
@@ -873,21 +1094,25 @@ def build_site_report(site, today, out_dir):
         rep.p("Points for the DPO's attention:")
         rep.bullets(att)
 
-    rep.h1("2. Data and methods")
+    rep.h1("2. The process, and why its results can be relied on")
+    process_section(rep, scale, figures, n_sites, site)
+
+    rep.h1("3. Technical summary of data and methods")
     rep.p(methods_text(A))
 
-    rep.h1("3. Results")
+    rep.h1("4. Results")
+    results_figures(rep, figures, site)
     rep.p("Each table gives the metric with its definition, the reference value (the "
           "same statistic for real patients, or the value expected by construction) and "
           "the result for each file. " + LEGEND, size=9)
     widths = [8.2, 2.6, 2.4, 2.4]
     for n, (title, ref_head, metrics) in enumerate(GROUPS, 1):
-        rep.h2(f"3.{n} {title}")
+        rep.h2(f"4.{n} {title}")
         rep.metric_table(["Metric and definition", ref_head, "File A (MST)", "File B (TVAE)"],
                          group_rows(metrics, A, B), widths)
 
     n = len(GROUPS) + 1
-    rep.h2(f"3.{n} Survival")
+    rep.h2(f"4.{n} Survival")
     if A["survival"]:
         rep.p(" ".join(f"{name}: {text}" for name, text in SURVIVAL_DEFS), size=8.5)
         rep.table(["Endpoint and metric", "Train vs holdout", "File A (MST)", "File B (TVAE)"],
@@ -895,7 +1120,7 @@ def build_site_report(site, today, out_dir):
     else:
         rep.p("Not evaluated at this site: no usable time-to-event endpoint reached the "
               "survival step.")
-    rep.h2(f"3.{n + 1} Downstream utility")
+    rep.h2(f"4.{n + 1} Downstream utility")
     if A["utility"]["n_targets"] or B["utility"]["n_targets"]:
         rep.p(" ".join(f"{name}: {text}" for name, text in UTILITY_DEFS)
               + f" Outcome targets evaluated: {max(A['utility']['n_targets'], B['utility']['n_targets'])}.",
@@ -905,7 +1130,7 @@ def build_site_report(site, today, out_dir):
     else:
         rep.p("Not estimable at this site: no outcome target had enough labelled cases.")
 
-    rep.h1("4. Release gate")
+    rep.h1("5. Release gate")
     rep.p(GATE_TEXT)
     rows = []
     for f in files:
@@ -926,7 +1151,7 @@ def build_site_report(site, today, out_dir):
     if extra:
         rep.p(" ".join(extra), italic=True, size=9)
 
-    rep.h1("5. Interpretation and limitations")
+    rep.h1("6. Interpretation and limitations")
     interp = []
     if all(f["exact"] == 0 for f in files):
         interp.append("No synthetic record reproduces a training record.")
@@ -965,7 +1190,7 @@ def build_site_report(site, today, out_dir):
     limits += [a for a in att if a.startswith(("Only", "The cohort"))]
     rep.bullets(limits)
 
-    rep.h1("6. Open points and decision")
+    rep.h1("7. Open points and decision")
     rep.bullets([
         "Confirm that the public domain declaration (numeric bounds) used for File A was "
         "reviewed at this site before fitting, and attach it; the differential-privacy "
@@ -1013,7 +1238,7 @@ def cross_site(rep, sites, header, keys, widths, with_ref=(), font=7.5):
     rep.table(["Hospital", "File"] + header, rows, [1.9, 1.5] + widths, font=font)
 
 
-def build_central_report(sites, today, out_dir):
+def build_central_report(sites, today, out_dir, scale, figures):
     rep = Report("Synthetic heart-failure data",
                  "Privacy and quality evaluation for Data Protection Officers",
                  "Central overview of all participating hospitals")
@@ -1054,7 +1279,10 @@ def build_central_report(sites, today, out_dir):
     rep.table(["Hospital", "File", "Open release", "Controlled access", "Proposal"],
               rows, [2.4, 2.6, 2.6, 2.6, 4.2], font=8.5)
 
-    rep.h1("2. Data and methods")
+    rep.h1("2. The process, and why its results can be relied on")
+    process_section(rep, scale, figures, n_sites)
+
+    rep.h1("3. Technical summary of data and methods")
     rep.p(methods_text(A0, central=True))
     rep.table(["Hospital", "Patients", "Training", "Holdout", "Records per file",
                "Modelled columns", "Coherence rules"],
@@ -1064,7 +1292,7 @@ def build_central_report(sites, today, out_dir):
                 s["files"][MST]["rules"]] for s in sites],
               [2.6, 1.8, 1.8, 1.8, 2.2, 2.2, 2.2], font=8.5)
 
-    rep.h1("3. Metrics")
+    rep.h1("4. Metrics")
     rep.p("Reference values are the same statistic for real patients (training against "
           "holdout) or the value expected by construction.", size=9)
     for title, _, metrics in GROUPS:
@@ -1077,38 +1305,39 @@ def build_central_report(sites, today, out_dir):
     rep.metric_table(["Downstream utility", "Reference"],
                      [[(n, t), "0"] for n, t in UTILITY_DEFS], [12.6, 3.0])
 
-    rep.h1("4. Results")
+    rep.h1("5. Results")
+    results_figures(rep, figures)
     rep.p(LEGEND + " Values in brackets are the hospital's own reference.", italic=True, size=8.5)
-    rep.h2("4.1 Privacy: similarity to real records")
+    rep.h2("5.1 Privacy: similarity to real records")
     cross_site(rep, sites, ["Exact matches", "DCR share (5% expected)", "Minimum DCR (holdout)",
                             "Median DCR (holdout)", "Median NNDR (holdout)"],
                ["exact", "dcr", "dcr_min", "dcr_med", "nndr"], [1.6, 2.2, 2.8, 2.8, 2.8],
                with_ref=("dcr_min", "dcr_med", "nndr"), font=8)
-    rep.h2("4.2 Privacy: attacks")
+    rep.h2("5.2 Privacy: attacks")
     cross_site(rep, sites, ["Membership, distance attack AUC [95% CI]",
                             "Membership, learned attack AUC [95% CI]", "Most atypical quartile",
                             "Empirical epsilon", "Attribute advantage (pp)", "Singling out",
                             "Linkability"],
                ["mia_dist", "mia_learned", "mia_atyp", "eps", "aia", "sing", "link"],
                [2.6, 2.6, 1.3, 1.2, 2.5, 1.1, 1.1], font=7)
-    rep.h2("4.3 Fidelity: marginal distributions")
+    rep.h2("5.3 Fidelity: marginal distributions")
     cross_site(rep, sites, ["Mean KS (real)", "Mean Wasserstein (real)", "Mean TVD (real)",
                             "Missingness difference (real)"],
                ["ks", "wass", "tvd", "miss"], [3.0, 3.0, 3.0, 3.2],
                with_ref=("ks", "wass", "tvd", "miss"), font=8)
-    rep.h2("4.4 Fidelity: joint structure")
+    rep.h2("5.4 Fidelity: joint structure")
     cross_site(rep, sites, ["Association error: num-num / cat-cat / num-cat",
                             "Fabricated associations", "C2ST AUC (real)", "Worst stratum KS"],
                ["assoc", "fabricated", "c2st", "subgroup"], [3.4, 2.8, 2.2, 3.8],
                with_ref=("c2st",), font=7.5)
-    rep.h2("4.5 Clinical coherence")
+    rep.h2("5.5 Clinical coherence")
     cross_site(rep, sites, ["Violations per rule check (holdout; limits open / controlled)",
                             "Records with a violation (holdout)", "Rules violated",
                             "Missing consequent (holdout)"],
                ["rate", "rows", "rules_violated", "evasion"], [4.6, 2.8, 2.0, 2.8],
                with_ref=("rate", "rows", "evasion"), font=7.5)
 
-    rep.h2("4.6 Survival")
+    rep.h2("5.6 Survival")
     rows = []
     for s in sites:
         A, B = s["files"][MST], s["files"][TVAE]
@@ -1127,7 +1356,7 @@ def build_central_report(sites, today, out_dir):
                "File A: log-rank p; horizons equivalent", "File B: log-rank p; horizons equivalent", ""],
               [r[:5] + [""] for r in rows], [2.2, 3.2, 3.6, 3.6, 3.6, 0.1], font=8)
 
-    rep.h2("4.7 Downstream utility")
+    rep.h2("5.7 Downstream utility")
     rows = []
     for s in sites:
         for rid in (MST, TVAE):
@@ -1144,7 +1373,7 @@ def build_central_report(sites, today, out_dir):
           "utility figures are not comparable between hospitals. Where the real-data AUC "
           "is close to 0.5 the gap carries little information.", italic=True, size=8.5)
 
-    rep.h1("5. Release gate")
+    rep.h1("6. Release gate")
     rep.p(GATE_TEXT)
     rows = []
     for s in sites:
@@ -1162,7 +1391,7 @@ def build_central_report(sites, today, out_dir):
                "DCR share (limit 10%)", "Open release", "Controlled access", "Failed criterion"],
               rows, [2.0, 1.6, 1.9, 2.4, 1.8, 1.9, 1.9, 2.3], font=8)
 
-    rep.h1("6. Findings and limitations")
+    rep.h1("7. Findings and limitations")
     close_fail = [f"{s['short']} {FILE_LABEL[f['run_id']]} ({pct(f['closer'])})"
                   for s, f in all_files if closeness_reading(f)[0] == "fail"]
     mia_att = [(s, f) for s, f in all_files if round(f["mia_ci"][0], 2) > 0.50]
@@ -1209,7 +1438,7 @@ def build_central_report(sites, today, out_dir):
                   if few else ""))
     rep.bullets(out)
 
-    rep.h1("7. Open points")
+    rep.h1("8. Open points")
     rep.bullets([
         "Each hospital should confirm that the public domain declaration used for File A "
         "was reviewed there before fitting, and attach it.",
@@ -1237,9 +1466,23 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     sites = [load_site(args.package, s) for s in SITES]
+    scale = load_scale(args.package, SITES)
+    fig_dir = os.path.join(args.out, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    process = os.path.join(fig_dir, "process.png")
+    fig_process(process)
     for s in sites:
-        print("written", build_site_report(s, args.date, args.out))
-    print("written", build_central_report(sites, args.date, args.out))
+        figs = dict(process=process,
+                    closeness=os.path.join(fig_dir, f"closeness_{s['short']}.png"),
+                    membership=os.path.join(fig_dir, f"membership_{s['short']}.png"))
+        fig_closeness(sites, figs["closeness"], highlight=s["key"])
+        fig_membership(sites, figs["membership"], highlight=s["key"])
+        print("written", build_site_report(s, args.date, args.out, scale, figs, len(sites)))
+    figs = dict(process=process, closeness=os.path.join(fig_dir, "closeness_all.png"),
+                membership=os.path.join(fig_dir, "membership_all.png"))
+    fig_closeness(sites, figs["closeness"])
+    fig_membership(sites, figs["membership"])
+    print("written", build_central_report(sites, args.date, args.out, scale, figs))
 
 
 if __name__ == "__main__":

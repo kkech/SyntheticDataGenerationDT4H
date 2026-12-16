@@ -97,6 +97,11 @@ matplotlib>=3.7
 # campaign; loading generators pickled under a different numpy major
 # raises a clear error naming this fix.
 
+# --- reports for Data Protection Officers ---
+# make_dpo_reports.py writes Word documents from the aggregate evaluation
+# reports; it needs nothing else from the pipeline's environment.
+python-docx>=1.1
+
 # --- tests ---
 # `python -m pytest tests/` is the pre-campaign sanity check at every
 # site; run it after any pull and before any long run.
